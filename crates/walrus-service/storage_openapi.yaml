@@ -281,6 +281,54 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Status'
+  /v1/blobs/{blob_id}/prunePrimarySlivers:
+    post:
+      tags:
+      - Writing Blobs
+      summary: Prune primary slivers.
+      description: |-
+        Experimental "keep secondaries" post-dissemination pruning. Accepts a BCS-encoded storage
+        confirmation certificate for the blob whose signers hold **all** shards in the current epoch.
+        If the node has pruning enabled, the blob is certified, and the node stores the secondary
+        slivers of all its shards, the node deletes its primary slivers for the blob and from then on
+        serves only secondary slivers for it.
+      operationId: prune_primary_slivers
+      parameters:
+      - name: blob_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/BlobId'
+      requestBody:
+        description: BCS-encoded confirmation certificate signed by all shards
+        content:
+          application/octet-stream:
+            schema:
+              type: array
+              items:
+                type: integer
+                format: int32
+                minimum: 0
+        required: true
+      responses:
+        '200':
+          description: The primary slivers were pruned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiSuccess_String'
+        '400':
+          description: May be returned when (1) The blob is not certified according to this node. (2) The blob object the certificate was signed for is no longer registered (or belongs to a different blob), so the blob's data may have been deleted and re-uploaded since the confirmations were signed. (3) The certificate does not cover all shards. (4) The certificate is for a different epoch than the node's current committee epoch. (5) The certificate is malformed or its signature is invalid. (6) The node does not hold the secondary slivers of all its shards for this blob, so it must not drop its primaries. (7) The node is not configured to prune primary slivers. (8) This node deletes blob data as soon as a blob is deleted, so a certificate for a permanent blob cannot show that the data survived since the confirmations were signed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+        '500':
+          description: An internal server error has occurred. Please report this error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
   /v1/blobs/{blob_id}/recoverySymbols:
     get:
       tags:
@@ -342,7 +390,7 @@ paths:
                   format: int32
                   minimum: 0
         '400':
-          description: May be returned when (1) The index identifying the resource is out-of-range for the system. (2) The shard associated with the operation is not assigned to this storage node.
+          description: May be returned when (1) The index identifying the resource is out-of-range for the system. (2) The requested primary sliver was pruned after the blob was disseminated to all shards ("keep secondaries" pruning). The secondary sliver is still available. (3) The shard associated with the operation is not assigned to this storage node.
           content:
             application/json:
               schema:
@@ -409,7 +457,7 @@ paths:
                   format: int32
                   minimum: 0
         '400':
-          description: May be returned when (1) The index identifying the resource is out-of-range for the system. (2) The shard associated with the operation is not assigned to this storage node.
+          description: May be returned when (1) The index identifying the resource is out-of-range for the system. (2) The requested primary sliver was pruned after the blob was disseminated to all shards ("keep secondaries" pruning). The secondary sliver is still available. (3) The shard associated with the operation is not assigned to this storage node.
           content:
             application/json:
               schema:

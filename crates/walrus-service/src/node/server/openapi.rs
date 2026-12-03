@@ -32,6 +32,7 @@ pub(super) const GROUP_SYNC_SHARD: &str = "Sync Shard";
         routes::health_info,
         routes::inconsistency_proof,
         routes::list_recovery_symbols,
+        routes::prune_primary_slivers,
         routes::put_metadata,
         routes::put_sliver,
     ),

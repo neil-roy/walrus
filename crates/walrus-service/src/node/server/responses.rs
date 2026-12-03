@@ -16,7 +16,12 @@ use walrus_storage_node_client::api::errors::{Status, StatusCode as ApiStatusCod
 use super::extract::BcsRejection;
 use crate::{
     common::api::RestApiError,
-    node::{InconsistencyProofError, StoreSliverError, SyncShardServiceError},
+    node::{
+        InconsistencyProofError,
+        PrunePrimarySliversError,
+        StoreSliverError,
+        SyncShardServiceError,
+    },
 };
 
 /// Helper type for attaching [`BcsRejection`]s to errors.
@@ -86,6 +91,12 @@ impl From<StoreSliverError> for OrRejection<StoreSliverError> {
         Self::Err(value)
     }
 }
+impl From<PrunePrimarySliversError> for OrRejection<PrunePrimarySliversError> {
+    fn from(value: PrunePrimarySliversError) -> Self {
+        Self::Err(value)
+    }
+}
+
 impl From<InconsistencyProofError> for OrRejection<InconsistencyProofError> {
     fn from(value: InconsistencyProofError) -> Self {
         Self::Err(value)

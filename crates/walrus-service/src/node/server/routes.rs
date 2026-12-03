@@ -31,6 +31,7 @@ use walrus_core::{
     },
     messages::{
         BlobPersistenceType,
+        ConfirmationCertificate,
         InvalidBlobIdAttestation,
         SignedMessage,
         SignedSyncShardRequest,
@@ -57,6 +58,7 @@ use crate::{
         BlobStatusError,
         ComputeStorageConfirmationError,
         InconsistencyProofError,
+        PrunePrimarySliversError,
         RetrieveMetadataError,
         RetrieveSliverError,
         RetrieveSymbolError,
@@ -93,6 +95,8 @@ pub const LIST_DECODING_SYMBOL_ENDPOINT: &str = "/v1/blobs/{blob_id}/decodingSym
 /// The path to push inconsistency proofs.
 pub const INCONSISTENCY_PROOF_ENDPOINT: &str =
     "/v1/blobs/{blob_id}/inconsistencyProof/{sliver_type}";
+/// The path to request pruning of a blob's primary slivers after full dissemination.
+pub const PRUNE_PRIMARY_SLIVERS_ENDPOINT: &str = "/v1/blobs/{blob_id}/prunePrimarySlivers";
 /// The path to get the status of a blob.
 pub const BLOB_STATUS_ENDPOINT: &str = "/v1/blobs/{blob_id}/status";
 pub const HEALTH_ENDPOINT: &str = "/v1/health";
@@ -725,6 +729,44 @@ pub async fn inconsistency_proof<S: SyncServiceState>(
         .await?;
 
     Ok(ApiSuccess::ok(attestation))
+}
+
+/// Prune primary slivers.
+///
+/// Experimental "keep secondaries" post-dissemination pruning. Accepts a BCS-encoded storage
+/// confirmation certificate for the blob whose signers hold **all** shards in the current epoch.
+/// If the node has pruning enabled, the blob is certified, and the node stores the secondary
+/// slivers of all its shards, the node deletes its primary slivers for the blob and from then on
+/// serves only secondary slivers for it.
+#[tracing::instrument(skip_all, err(level = Level::DEBUG), fields(walrus.blob_id = %blob_id.0))]
+#[utoipa::path(
+    post,
+    path = PRUNE_PRIMARY_SLIVERS_ENDPOINT,
+    params(("blob_id" = BlobId,)),
+    request_body(
+        content = [u8],
+        description = "BCS-encoded confirmation certificate signed by all shards"
+    ),
+    responses(
+        (status = 200, description = "The primary slivers were pruned", body = ApiSuccess<String>),
+        PrunePrimarySliversError,
+    ),
+    tag = openapi::GROUP_STORING_BLOBS
+)]
+pub async fn prune_primary_slivers<S: SyncServiceState>(
+    State(state): State<RestApiState<S>>,
+    Path(blob_id): Path<BlobIdString>,
+    body: axum::body::Bytes,
+) -> Result<ApiSuccess<String>, OrRejection<PrunePrimarySliversError>> {
+    let blob_id = blob_id.0;
+    let certificate: ConfirmationCertificate = Bcs::from_bytes(&body)?.0;
+    let n_pruned = state
+        .service
+        .prune_primary_slivers(&blob_id, certificate)
+        .await?;
+    Ok(ApiSuccess::ok(format!(
+        "pruned {n_pruned} primary sliver(s)"
+    )))
 }
 
 /// Get the status of a blob.

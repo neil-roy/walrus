@@ -432,6 +432,10 @@ where
                 routes::INCONSISTENCY_PROOF_ENDPOINT,
                 post(routes::inconsistency_proof),
             )
+            .route(
+                routes::PRUNE_PRIMARY_SLIVERS_ENDPOINT,
+                post(routes::prune_primary_slivers),
+            )
             .route(routes::BLOB_STATUS_ENDPOINT, get(routes::get_blob_status))
             .route(routes::HEALTH_ENDPOINT, get(routes::health_info))
             .route(routes::SYNC_SHARD_ENDPOINT, post(routes::sync_shard))
