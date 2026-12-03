@@ -36,6 +36,7 @@ pub use sync_shard::{SignedSyncShardRequest, SyncShardMsg, SyncShardRequest, Syn
 mod certificate;
 pub use certificate::{
     CertificateError,
+    CertificateVerificationError,
     ConfirmationCertificate,
     InvalidBlobCertificate,
     ProtocolMessageCertificate,
