@@ -1,2 +1,3 @@
 # Generated benchmark and test outputs
 /out/
+__pycache__/
