@@ -168,6 +168,7 @@ use self::{
     registration_notifier::RegistrationNotifier,
     shard_sync::ShardSyncHandler,
     storage::{
+        RequiredSlivers,
         ShardStatus,
         ShardStorage,
         blob_info::{BlobInfoApi, CertifiedBlobInfoApi},
@@ -2247,7 +2248,7 @@ impl StorageNodeInner {
     ) -> anyhow::Result<bool> {
         match self
             .storage
-            .contains_sliver_pairs_in_all(blob_id, shards)
+            .contains_slivers_in_all(blob_id, shards, RequiredSlivers::Pair)
             .await
         {
             Ok(is_stored) => Ok(is_stored),
@@ -2335,7 +2336,11 @@ impl StorageNodeInner {
     ) -> anyhow::Result<bool> {
         Ok(self
             .storage
-            .contains_sliver_pairs_in_all_snapshot(blob_id, active_shard_storages)?)
+            .contains_sliver_pairs_in_all_snapshot(
+                blob_id,
+                active_shard_storages,
+                RequiredSlivers::Pair,
+            )?)
     }
 
     pub(crate) fn storage(&self) -> &Storage {

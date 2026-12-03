@@ -356,6 +356,9 @@ pub struct DatabaseConfig {
     pub(super) event_cursor: Option<DatabaseTableOptions>,
     /// Pending recover blobs database options.
     pub(super) pending_recover_blobs: Option<DatabaseTableOptions>,
+    /// Pruned primary blobs database options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pruned_primary_blobs: Option<DatabaseTableOptions>,
     /// Blob info snapshot publication database options.
     pub(super) blob_info_snapshot_publication: Option<DatabaseTableOptions>,
     /// Shard database options.
@@ -483,6 +486,11 @@ impl DatabaseConfig {
         Self::inherit_from_or_use_template(&self.pending_recover_blobs, self.standard())
     }
 
+    /// Returns the pruned primary blobs database option.
+    pub fn pruned_primary_blobs(&self) -> DatabaseTableOptions {
+        Self::inherit_from_or_use_template(&self.pruned_primary_blobs, self.standard())
+    }
+
     /// Returns the blob info snapshot publication database option.
     pub fn blob_info_snapshot_publication(&self) -> DatabaseTableOptions {
         Self::inherit_from_or_use_template(&self.blob_info_snapshot_publication, self.standard())
@@ -570,6 +578,7 @@ impl Default for DatabaseConfig {
             storage_pool_info: None,
             event_cursor: None,
             pending_recover_blobs: None,
+            pruned_primary_blobs: None,
             blob_info_snapshot_publication: None,
             shard: None,
             shard_status: None,
@@ -796,6 +805,11 @@ impl DatabaseTableOptionsFactory {
     /// Returns the pending recover blobs database option.
     pub fn pending_recover_blobs(&self) -> Options {
         self.to_options(&self.config.pending_recover_blobs(), false)
+    }
+
+    /// Returns the pruned primary blobs database option.
+    pub fn pruned_primary_blobs(&self) -> Options {
+        self.to_options(&self.config.pruned_primary_blobs(), false)
     }
 
     /// Returns the blob info snapshot publication database option.

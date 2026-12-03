@@ -28,6 +28,7 @@ use walrus_core::{
     BlobId,
     Epoch,
     ShardIndex,
+    SliverType,
     messages::{SyncShardRequest, SyncShardResponse},
     metadata::{BlobMetadata, VerifiedBlobMetadataWithId},
 };
@@ -83,6 +84,9 @@ mod metrics;
 mod pending_recover_blobs;
 pub(crate) use pending_recover_blobs::PendingRecoverBlob;
 use pending_recover_blobs::PendingRecoverBlobsTable;
+mod pruned_primary_blobs;
+pub(crate) use pruned_primary_blobs::PrunedPrimaryBlob;
+use pruned_primary_blobs::PrunedPrimaryBlobsTable;
 mod blob_info_snapshot_publication;
 pub(crate) use blob_info_snapshot_publication::SnapshotPublication;
 use blob_info_snapshot_publication::SnapshotPublicationTable;
@@ -92,7 +96,7 @@ mod sliver_store;
 
 pub(crate) use shard::{ShardStatus, ShardStorage};
 use sliver_store::SliverStore;
-pub(crate) use sliver_store::{PrimarySliverData, SecondarySliverData};
+pub(crate) use sliver_store::{PrimarySliverData, RequiredSlivers, SecondarySliverData};
 
 /// The status of the node.
 ///
@@ -354,6 +358,7 @@ pub struct Storage {
     blob_info: BlobInfoTable,
     event_cursor: EventCursorTable,
     pending_recover_blobs: PendingRecoverBlobsTable,
+    pruned_primary_blobs: PrunedPrimaryBlobsTable,
     snapshot_publication: SnapshotPublicationTable,
     garbage_collector_table: DBMap<String, Epoch>,
     shards: Arc<RwLock<HashMap<ShardIndex, Arc<ShardStorage>>>>,
@@ -455,6 +460,8 @@ impl Storage {
             EventCursorTable::options(&db_table_opts_factory);
         let (pending_recover_blobs_cf_name, pending_recover_blobs_options) =
             PendingRecoverBlobsTable::options(&db_table_opts_factory);
+        let (pruned_primary_blobs_cf_name, pruned_primary_blobs_options) =
+            PrunedPrimaryBlobsTable::options(&db_table_opts_factory);
         let (snapshot_publication_cf_name, snapshot_publication_options) =
             SnapshotPublicationTable::options(&db_table_opts_factory);
         let garbage_collector_table_cf_name = garbage_collector_table_cf_name();
@@ -468,6 +475,7 @@ impl Storage {
                 (metadata_cf_name, metadata_options),
                 (event_cursor_cf_name, event_cursor_options),
                 (pending_recover_blobs_cf_name, pending_recover_blobs_options),
+                (pruned_primary_blobs_cf_name, pruned_primary_blobs_options),
                 (snapshot_publication_cf_name, snapshot_publication_options),
                 (
                     garbage_collector_table_cf_name,
@@ -538,6 +546,7 @@ impl Storage {
 
         let event_cursor = EventCursorTable::reopen(&database)?;
         let pending_recover_blobs = PendingRecoverBlobsTable::reopen(&database)?;
+        let pruned_primary_blobs = PrunedPrimaryBlobsTable::reopen(&database)?;
         let snapshot_publication = SnapshotPublicationTable::reopen(&database)?;
         let blob_info = BlobInfoTable::reopen(
             &database,
@@ -574,6 +583,7 @@ impl Storage {
             blob_info,
             event_cursor,
             pending_recover_blobs,
+            pruned_primary_blobs,
             snapshot_publication,
             garbage_collector_table,
             shards,
@@ -1325,6 +1335,8 @@ impl Storage {
         let mut batch = self.metadata.batch();
         self.delete_metadata(&mut batch, blob_id, false)?;
         self.delete_slivers(&mut batch, blob_id).await?;
+        self.pruned_primary_blobs
+            .delete_in_batch(&mut batch, blob_id)?;
         batch.write()?;
         Ok(())
     }
@@ -1369,6 +1381,13 @@ impl Storage {
             &self.metadata.cf().expect("metadata CF must always exist"),
             blob_id,
         )?;
+        transaction.delete_cf(
+            &self
+                .pruned_primary_blobs
+                .cf()
+                .expect("pruned primary blobs CF must always exist"),
+            blob_id,
+        )?;
         for shard in shards {
             shard.delete_sliver_pair_in_transaction(transaction, blob_id)?;
         }
@@ -1379,10 +1398,22 @@ impl Storage {
     ///
     /// The operation is delegated as one unit so storage backends that index a blob across shards
     /// can answer it without issuing one lookup per shard.
+    #[cfg(test)]
     pub(crate) async fn contains_sliver_pairs_in_all(
         &self,
         blob_id: &BlobId,
         required_shards: &[ShardIndex],
+    ) -> Result<bool, TypedStoreError> {
+        self.contains_slivers_in_all(blob_id, required_shards, RequiredSlivers::Pair)
+            .await
+    }
+
+    /// Returns whether the `required` slivers are stored for `blob_id` in every required shard.
+    pub(crate) async fn contains_slivers_in_all(
+        &self,
+        blob_id: &BlobId,
+        required_shards: &[ShardIndex],
+        required: RequiredSlivers,
     ) -> Result<bool, TypedStoreError> {
         let shard_stores = {
             let shards = self.shards.read().await;
@@ -1401,7 +1432,7 @@ impl Storage {
         };
 
         self.sliver_store
-            .contains_sliver_pairs_in_all(*blob_id, shard_stores)
+            .contains_slivers_in_all(*blob_id, shard_stores, required)
             .await
     }
 
@@ -1411,13 +1442,14 @@ impl Storage {
         &self,
         blob_id: &BlobId,
         shard_storages: &[Arc<ShardStorage>],
+        required: RequiredSlivers,
     ) -> Result<bool, TypedStoreError> {
         let stores = shard_storages
             .iter()
             .map(|storage| (storage.id(), storage.sliver_store()))
             .collect::<Vec<_>>();
         self.sliver_store
-            .contains_sliver_pairs_in_all_sync(blob_id, &stores)
+            .contains_slivers_in_all_sync(blob_id, &stores, required)
     }
 
     /// Returns true if the provided blob-id is stored at the specified shard.
@@ -1639,6 +1671,50 @@ impl Storage {
         &self,
     ) -> Result<Vec<(BlobId, PendingRecoverBlob)>, TypedStoreError> {
         self.pending_recover_blobs.scan_all()
+    }
+
+    /// Returns true if this node pruned the primary slivers of the blob ("keep secondaries"
+    /// post-dissemination pruning).
+    pub(crate) fn is_primary_pruned(&self, blob_id: &BlobId) -> Result<bool, TypedStoreError> {
+        self.pruned_primary_blobs.contains(blob_id)
+    }
+
+    /// Returns the pruning record of the blob, if its primary slivers were pruned.
+    #[cfg(test)]
+    pub(crate) fn get_pruned_primary_record(
+        &self,
+        blob_id: &BlobId,
+    ) -> Result<Option<PrunedPrimaryBlob>, TypedStoreError> {
+        self.pruned_primary_blobs.get(blob_id)
+    }
+
+    /// Prunes the primary slivers of `blob_id` on the given shards and keeps the secondaries.
+    ///
+    /// The pruning record is persisted *before* the primary slivers are deleted. A crash between
+    /// the two writes therefore leaves the node with a record and some leftover primaries, which
+    /// is safe (it only stores more than necessary), and a retried prune request deletes them.
+    ///
+    /// Returns the number of shards on which a primary sliver was present and has been deleted.
+    #[tracing::instrument(skip_all, fields(walrus.blob_id = %blob_id))]
+    pub(crate) fn prune_primary_slivers(
+        &self,
+        blob_id: &BlobId,
+        certificate_epoch: Epoch,
+        shards: &[Arc<ShardStorage>],
+    ) -> Result<usize, TypedStoreError> {
+        self.pruned_primary_blobs
+            .insert(blob_id, &PrunedPrimaryBlob::new(certificate_epoch))?;
+
+        let mut batch = self.metadata.batch();
+        let mut n_pruned = 0;
+        for shard in shards {
+            if shard.is_sliver_type_stored(blob_id, SliverType::Primary)? {
+                shard.delete_primary_sliver(&mut batch, blob_id)?;
+                n_pruned += 1;
+            }
+        }
+        batch.write()?;
+        Ok(n_pruned)
     }
 
     /// Returns the current blob info snapshot publication record, if any.
@@ -2099,6 +2175,173 @@ pub(crate) mod tests {
         receiver
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the update should not wait for the other blob ID's lock")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_primary_slivers_keeps_secondaries_and_is_cleaned_up_with_blob() -> TestResult {
+        const OTHER_BLOB_ID: BlobId = BlobId([99; 32]);
+        let shards = [ShardIndex(0), ShardIndex(1)];
+        let storage = populated_storage(&[
+            (
+                shards[0],
+                vec![
+                    (BLOB_ID, WhichSlivers::Both),
+                    (OTHER_BLOB_ID, WhichSlivers::Both),
+                ],
+            ),
+            (shards[1], vec![(BLOB_ID, WhichSlivers::Both)]),
+        ])
+        .await?;
+        let storage = storage.as_ref();
+
+        assert!(!storage.is_primary_pruned(&BLOB_ID)?);
+        assert!(
+            storage
+                .contains_slivers_in_all(&BLOB_ID, &shards, RequiredSlivers::Pair)
+                .await?
+        );
+
+        let shard_storages = vec![
+            storage
+                .shard_storage(shards[0])
+                .await
+                .expect("shard exists"),
+            storage
+                .shard_storage(shards[1])
+                .await
+                .expect("shard exists"),
+        ];
+        assert_eq!(
+            storage.prune_primary_slivers(&BLOB_ID, 7, &shard_storages)?,
+            2
+        );
+
+        assert!(storage.is_primary_pruned(&BLOB_ID)?);
+        assert_eq!(
+            storage
+                .get_pruned_primary_record(&BLOB_ID)?
+                .map(|record| record.certificate_epoch()),
+            Some(7)
+        );
+        for shard_storage in &shard_storages {
+            assert!(!shard_storage.is_sliver_type_stored(&BLOB_ID, SliverType::Primary)?);
+            assert!(shard_storage.is_sliver_type_stored(&BLOB_ID, SliverType::Secondary)?);
+        }
+        // The pair is gone, but the blob is still stored for the "secondaries only" requirement.
+        assert!(
+            !storage
+                .contains_slivers_in_all(&BLOB_ID, &shards, RequiredSlivers::Pair)
+                .await?
+        );
+        assert!(
+            storage
+                .contains_slivers_in_all(&BLOB_ID, &shards, RequiredSlivers::SecondaryOnly)
+                .await?
+        );
+
+        // Other blobs are untouched.
+        assert!(!storage.is_primary_pruned(&OTHER_BLOB_ID)?);
+        assert!(shard_storages[0].is_sliver_type_stored(&OTHER_BLOB_ID, SliverType::Primary)?);
+
+        // Pruning again is a no-op.
+        assert_eq!(
+            storage.prune_primary_slivers(&BLOB_ID, 7, &shard_storages)?,
+            0
+        );
+
+        // Deleting the blob's data also removes the pruning record, so a re-registered blob with
+        // the same ID starts out requiring both slivers again.
+        storage.delete_blob_data(&BLOB_ID).await?;
+        assert!(!storage.is_primary_pruned(&BLOB_ID)?);
+        assert!(!shard_storages[0].is_sliver_type_stored(&BLOB_ID, SliverType::Secondary)?);
+        Ok(())
+    }
+
+    /// A node upgraded from a release without KS pruning opens a database that has no
+    /// `pruned_primary_blobs` column family; it must be created on open.
+    #[test]
+    #[cfg_attr(msim, ignore)]
+    fn opens_database_without_pruned_primary_blobs_column_family() -> TestResult {
+        // Create the database and remove the new column family in a first runtime; dropping the
+        // runtime stops the metrics task that keeps the database open.
+        let temp_dir = Runtime::new()?.block_on(async {
+            let WithTempDir {
+                inner: storage,
+                temp_dir,
+            } = empty_storage_with_shards(&[SHARD_INDEX]).await;
+            storage
+                .database
+                .drop_cf(constants::pruned_primary_blobs_cf_name())?;
+            assert!(
+                storage
+                    .database
+                    .cf_handle(constants::pruned_primary_blobs_cf_name())
+                    .is_none()
+            );
+            Result::<_, anyhow::Error>::Ok(temp_dir)
+        })?;
+
+        Runtime::new()?.block_on(async move {
+            let storage = Storage::open(
+                temp_dir.path(),
+                DatabaseConfig::default_for_test(),
+                MetricConf::default(),
+                Registry::default(),
+            )?;
+            assert!(!storage.is_primary_pruned(&BLOB_ID)?);
+            let shard_storage = storage
+                .shard_storage(SHARD_INDEX)
+                .await
+                .expect("shard exists");
+            assert_eq!(
+                storage.prune_primary_slivers(&BLOB_ID, 1, &[shard_storage])?,
+                0
+            );
+            assert!(storage.is_primary_pruned(&BLOB_ID)?);
+            Result::<(), anyhow::Error>::Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Garbage collection of an expired, pruned blob also removes its pruning record.
+    #[tokio::test]
+    async fn expired_data_deletion_removes_pruning_record() -> TestResult {
+        let storage = empty_storage().await;
+        let storage = storage.as_ref();
+        storage.set_node_status(NodeStatus::Active)?;
+        let node_metrics = NodeMetricSet::new(&Registry::default());
+        let metadata = walrus_core::test_utils::verified_blob_metadata();
+        let blob_id = *metadata.blob_id();
+        let shard_storage = storage
+            .shard_storage(SHARD_INDEX)
+            .await
+            .expect("shard storage should exist");
+
+        let registered = BlobRegistered::for_testing(blob_id);
+        let expired_epoch = registered.end_epoch + 1;
+        storage.update_blob_info(0, &registered.into())?;
+        storage.put_verified_metadata(&metadata).await?;
+        shard_storage
+            .put_sliver(blob_id, get_sliver(SliverType::Primary, 1))
+            .await?;
+        shard_storage
+            .put_sliver(blob_id, get_sliver(SliverType::Secondary, 2))
+            .await?;
+        assert_eq!(
+            storage.prune_primary_slivers(&blob_id, 1, std::slice::from_ref(&shard_storage))?,
+            1
+        );
+        assert!(storage.is_primary_pruned(&blob_id)?);
+
+        assert!(
+            storage
+                .delete_expired_blob_data(expired_epoch, &node_metrics, 100)
+                .await?
+        );
+        assert!(!storage.is_primary_pruned(&blob_id)?);
+        assert!(storage.get_metadata(&blob_id)?.is_none());
+        assert!(!shard_storage.is_sliver_type_stored(&blob_id, SliverType::Secondary)?);
         Ok(())
     }
 

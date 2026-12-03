@@ -79,6 +79,7 @@ use crate::{
                 per_object_blob_info_cf_name,
                 per_object_pooled_blob_info_cf_name,
                 primary_slivers_column_family_name,
+                pruned_primary_blobs_cf_name,
                 secondary_slivers_column_family_name,
                 storage_pool_info_cf_name,
             },
@@ -1587,6 +1588,7 @@ fn cf_options_for_name(
                 name if name == node_status_cf_name() => factory.node_status(),
                 name if name == event_cursor_cf_name() => event_cursor_cf_options(factory),
                 name if name == pending_recover_blobs_cf_name() => factory.pending_recover_blobs(),
+                name if name == pruned_primary_blobs_cf_name() => factory.pruned_primary_blobs(),
                 name if name == garbage_collector_table_cf_name() => factory.garbage_collector(),
                 _ => RocksdbOptions::default(),
             }

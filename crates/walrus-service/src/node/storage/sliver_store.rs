@@ -80,6 +80,32 @@ impl From<SecondarySliverData> for SecondarySliver {
     }
 }
 
+/// Which slivers of a blob must be present on a shard for the blob to count as stored there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequiredSlivers {
+    /// Both the primary and the secondary sliver (the default RS2 requirement).
+    Pair,
+    /// Only the secondary sliver. Used for blobs whose primary slivers were pruned after full
+    /// dissemination ("keep secondaries" pruning).
+    SecondaryOnly,
+}
+
+impl RequiredSlivers {
+    fn may_have_check(self) -> fn(&ShardSliverStore, &BlobId) -> Result<bool, TypedStoreError> {
+        match self {
+            Self::Pair => ShardSliverStore::may_have_sliver_pair,
+            Self::SecondaryOnly => ShardSliverStore::may_have_secondary,
+        }
+    }
+
+    fn is_stored_check(self) -> fn(&ShardSliverStore, &BlobId) -> Result<bool, TypedStoreError> {
+        match self {
+            Self::Pair => ShardSliverStore::is_sliver_pair_stored,
+            Self::SecondaryOnly => ShardSliverStore::is_secondary_stored,
+        }
+    }
+}
+
 /// Node-wide sliver storage backend.
 ///
 /// Cross-shard operations live on this type so a backend can answer them without Walrus issuing a
@@ -124,58 +150,54 @@ impl SliverStore {
         }
     }
 
-    /// Returns whether both sliver types exist for `blob_id` in every required Walrus shard.
+    /// Returns whether the `required` slivers exist for `blob_id` in every required Walrus shard.
     ///
     /// The required shards are selected by the caller because committee and epoch policy do not
     /// belong in the storage backend. An empty set is complete by definition.
-    pub(crate) async fn contains_sliver_pairs_in_all(
+    pub(crate) async fn contains_slivers_in_all(
         &self,
         blob_id: BlobId,
         shards: Vec<(ShardIndex, ShardSliverStore)>,
+        required: RequiredSlivers,
     ) -> Result<bool, TypedStoreError> {
         match self.backend.as_ref() {
             SliverStoreBackend::RocksDb(_) => {
                 if shards.len() > 1
-                    && first_shard_failing_check(
-                        blob_id,
-                        &shards,
-                        ShardSliverStore::may_have_sliver_pair,
-                    )
-                    .await?
-                    .is_some()
+                    && first_shard_failing_check(blob_id, &shards, required.may_have_check())
+                        .await?
+                        .is_some()
                 {
                     return Ok(false);
                 }
 
-                Ok(first_shard_failing_check(
-                    blob_id,
-                    &shards,
-                    ShardSliverStore::is_sliver_pair_stored,
+                Ok(
+                    first_shard_failing_check(blob_id, &shards, required.is_stored_check())
+                        .await?
+                        .is_none(),
                 )
-                .await?
-                .is_none())
             }
         }
     }
 
     /// Synchronous counterpart used when the caller already runs on a blocking executor.
     #[cfg(msim)]
-    pub(crate) fn contains_sliver_pairs_in_all_sync(
+    pub(crate) fn contains_slivers_in_all_sync(
         &self,
         blob_id: &BlobId,
         shards: &[(ShardIndex, ShardSliverStore)],
+        required: RequiredSlivers,
     ) -> Result<bool, TypedStoreError> {
         match self.backend.as_ref() {
             SliverStoreBackend::RocksDb(_) => {
                 if shards.len() > 1 {
                     for (_, store) in shards {
-                        if !store.may_have_sliver_pair(blob_id)? {
+                        if !required.may_have_check()(store, blob_id)? {
                             return Ok(false);
                         }
                     }
                 }
                 for (_, store) in shards {
-                    if !store.is_sliver_pair_stored(blob_id)? {
+                    if !required.is_stored_check()(store, blob_id)? {
                         return Ok(false);
                     }
                 }
@@ -351,6 +373,10 @@ impl ShardSliverStore {
             && self.may_have(blob_id, SliverType::Secondary)?)
     }
 
+    pub(crate) fn may_have_secondary(&self, blob_id: &BlobId) -> Result<bool, TypedStoreError> {
+        self.may_have(blob_id, SliverType::Secondary)
+    }
+
     pub(crate) fn may_have(
         &self,
         blob_id: &BlobId,
@@ -380,6 +406,10 @@ impl ShardSliverStore {
     pub(crate) fn is_sliver_pair_stored(&self, blob_id: &BlobId) -> Result<bool, TypedStoreError> {
         Ok(self.contains(blob_id, SliverType::Primary)?
             && self.contains(blob_id, SliverType::Secondary)?)
+    }
+
+    pub(crate) fn is_secondary_stored(&self, blob_id: &BlobId) -> Result<bool, TypedStoreError> {
+        self.contains(blob_id, SliverType::Secondary)
     }
 
     pub(crate) fn contains(
@@ -573,6 +603,20 @@ impl ShardSliverStore {
             ShardSliverStoreBackend::RocksDb(store) => {
                 batch.delete_batch(&store.primary_slivers, std::iter::once(blob_id))?;
                 batch.delete_batch(&store.secondary_slivers, std::iter::once(blob_id))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Adds the deletion of only the primary sliver of `blob_id` to `batch`.
+    pub(crate) fn delete_primary_in_batch(
+        &self,
+        batch: &mut DBBatch,
+        blob_id: &BlobId,
+    ) -> Result<(), TypedStoreError> {
+        match &self.backend {
+            ShardSliverStoreBackend::RocksDb(store) => {
+                batch.delete_batch(&store.primary_slivers, std::iter::once(blob_id))?;
                 Ok(())
             }
         }

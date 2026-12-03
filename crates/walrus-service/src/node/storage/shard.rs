@@ -437,6 +437,18 @@ impl ShardStorage {
         self.slivers.delete_pair_in_batch(batch, blob_id)
     }
 
+    /// Deletes only the primary sliver for the given [`BlobId`], keeping the secondary sliver.
+    ///
+    /// Used by "keep secondaries" post-dissemination pruning.
+    #[tracing::instrument(skip_all, fields(walrus.shard_index = %self.id), err)]
+    pub(crate) fn delete_primary_sliver(
+        &self,
+        batch: &mut DBBatch,
+        blob_id: &BlobId,
+    ) -> Result<(), TypedStoreError> {
+        self.slivers.delete_primary_in_batch(batch, blob_id)
+    }
+
     /// Deletes the sliver pair for the given [`BlobId`] within a DB transaction.
     pub(crate) fn delete_sliver_pair_in_transaction(
         &self,

@@ -164,6 +164,13 @@ impl PerObjectPooledBlobInfo {
         }
     }
 
+    /// Returns the blob ID associated with this pooled blob object.
+    pub(crate) fn blob_id(&self) -> BlobId {
+        match self {
+            Self::V1(value) => value.blob_id,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn new_for_testing(
         blob_id: BlobId,
