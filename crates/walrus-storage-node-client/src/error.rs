@@ -58,6 +58,14 @@ impl NodeError {
             .unwrap_or(false)
     }
 
+    /// Returns true if the node rejected the request because it has not (yet) seen the blob as
+    /// certified, for example because it is still processing the `BlobCertified` event.
+    pub fn is_blob_not_certified(&self) -> bool {
+        self.status()
+            .map(|status| status.is_for_reason("NOT_CERTIFIED", STORAGE_NODE_ERROR_DOMAIN))
+            .unwrap_or(false)
+    }
+
     /// Returns true if the error is due to the shard not being assigned to the storage node.
     pub fn is_shard_not_assigned(&self) -> bool {
         // TODO(jsmith): use a constant shared between client and server.

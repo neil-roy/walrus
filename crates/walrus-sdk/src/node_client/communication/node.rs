@@ -22,7 +22,7 @@ use walrus_core::{
     SliverIndex,
     SliverPairIndex,
     encoding::{EitherDecodingSymbol, EncodingAxis, EncodingConfig, SliverData, SliverPair},
-    messages::{BlobPersistenceType, SignedStorageConfirmation},
+    messages::{BlobPersistenceType, ConfirmationCertificate, SignedStorageConfirmation},
     metadata::VerifiedBlobMetadataWithId,
 };
 use walrus_storage_node_client::{
@@ -330,6 +330,22 @@ impl<W> NodeCommunication<W> {
         tracing::debug!("retrieving confirmation");
         let result = self
             .get_confirmation_with_retries_inner(blob_id, epoch, blob_persistence_type)
+            .await;
+        self.to_node_result_with_n_shards(result)
+    }
+
+    /// Asks the node to prune its primary slivers of the blob, given a certificate showing that
+    /// all shards confirmed storing it ("keep secondaries" post-dissemination pruning).
+    #[tracing::instrument(level = Level::TRACE, parent = &self.span, skip_all)]
+    pub async fn prune_primary_slivers(
+        &self,
+        blob_id: &BlobId,
+        certificate: &ConfirmationCertificate,
+    ) -> NodeResult<String, NodeError> {
+        tracing::debug!(%blob_id, "requesting primary sliver pruning");
+        let result = self
+            .client
+            .prune_primary_slivers(blob_id, certificate)
             .await;
         self.to_node_result_with_n_shards(result)
     }

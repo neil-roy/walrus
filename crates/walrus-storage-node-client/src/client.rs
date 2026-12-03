@@ -39,6 +39,7 @@ use walrus_core::{
     merkle::MerkleProof,
     messages::{
         BlobPersistenceType,
+        ConfirmationCertificate,
         InvalidBlobIdAttestation,
         SignedStorageConfirmation,
         StorageConfirmation,
@@ -89,6 +90,7 @@ const LIST_RECOVERY_SYMBOLS_URL_TEMPLATE: &str = "/v1/blobs/:blob_id/recoverySym
 const LIST_DECODING_SYMBOLS_URL_TEMPLATE: &str = "/v1/blobs/:blob_id/decodingSymbols";
 const INCONSISTENCY_PROOF_URL_TEMPLATE: &str = "/v1/blobs/:blob_id/inconsistencyProof/:sliver_type";
 const BLOB_STATUS_URL_TEMPLATE: &str = "/v1/blobs/:blob_id/status";
+const PRUNE_PRIMARY_SLIVERS_URL_TEMPLATE: &str = "/v1/blobs/:blob_id/prunePrimarySlivers";
 const HEALTH_URL_TEMPLATE: &str = "/v1/health";
 const SYNC_SHARD_TEMPLATE: &str = "/v1/migrate/sync_shard";
 
@@ -214,6 +216,13 @@ impl UrlEndpoints {
         (
             self.blob_resource(blob_id, &format!("inconsistencyProof/{sliver_type}")),
             INCONSISTENCY_PROOF_URL_TEMPLATE,
+        )
+    }
+
+    fn prune_primary_slivers(&self, blob_id: &BlobId) -> (Url, &'static str) {
+        (
+            self.blob_resource(blob_id, "prunePrimarySlivers"),
+            PRUNE_PRIMARY_SLIVERS_URL_TEMPLATE,
         )
     }
 
@@ -890,6 +899,23 @@ impl StorageNodeClient {
         let (url, template) = self.endpoints.inconsistency_proof::<A>(blob_id);
         let request = self.create_request_with_payload(Method::POST, url, &inconsistency_proof);
 
+        self.send_and_parse_service_response(request, template)
+            .await
+    }
+
+    /// Asks the node to prune its primary slivers of the blob ("keep secondaries"
+    /// post-dissemination pruning).
+    ///
+    /// `certificate` must be a storage confirmation certificate for the blob in the node's current
+    /// epoch whose signers hold all shards. Returns the node's status message on success.
+    #[tracing::instrument(skip_all, fields(walrus.blob_id = %blob_id), err(level = Level::DEBUG))]
+    pub async fn prune_primary_slivers(
+        &self,
+        blob_id: &BlobId,
+        certificate: &ConfirmationCertificate,
+    ) -> Result<String, NodeError> {
+        let (url, template) = self.endpoints.prune_primary_slivers(blob_id);
+        let request = self.create_request_with_payload(Method::POST, url, certificate);
         self.send_and_parse_service_response(request, template)
             .await
     }

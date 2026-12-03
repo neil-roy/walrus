@@ -57,6 +57,7 @@ use walrus_core::{
         EncodingConfigEnum,
         EncodingFactory as _,
         RequiredCount,
+        Secondary,
         SliverData,
         SliverPair,
     },
@@ -246,6 +247,35 @@ impl ConfirmationCollection {
         ClientResult<ConfirmationCertificate>,
     ) {
         (self.confirmations, self.certificate)
+    }
+}
+
+/// Outcome of a request to prune the primary slivers of a blob ("keep secondaries"
+/// post-dissemination pruning); see [`WalrusNodeClient::prune_primary_slivers`].
+#[derive(Debug, Clone)]
+pub struct PrunePrimarySliversOutcome {
+    /// The number of shards whose nodes confirmed storing the blob.
+    pub confirmed_shards: usize,
+    /// The total number of shards.
+    pub n_shards: usize,
+    /// The response of each node to the prune request, keyed by its committee index.
+    ///
+    /// Empty if not all shards confirmed storage, in which case no prune request is sent.
+    pub node_results: Vec<(NodeIndex, Result<String, String>)>,
+}
+
+impl PrunePrimarySliversOutcome {
+    /// Returns true if all shards confirmed storage and the prune request was sent.
+    pub fn all_shards_confirmed(&self) -> bool {
+        self.confirmed_shards >= self.n_shards
+    }
+
+    /// Returns the number of nodes that accepted the prune request.
+    pub fn n_nodes_pruned(&self) -> usize {
+        self.node_results
+            .iter()
+            .filter(|(_, result)| result.is_ok())
+            .count()
     }
 }
 
@@ -620,9 +650,29 @@ impl<T: ReadClient> WalrusNodeClient<T> {
     {
         let metadata = self.retrieve_metadata(certified_epoch, blob_id).await?;
         self.check_read_data_size(metadata.metadata().unencoded_length())?;
-        let blob = self
+        let blob = match self
             .request_slivers_and_decode::<U>(certified_epoch, &metadata, consistency_check)
-            .await?;
+            .await
+        {
+            // Storage nodes may have pruned the primary slivers of a fully disseminated blob
+            // ("keep secondaries" pruning). Any 2f+1 secondary slivers still decode the blob.
+            Err(error)
+                if U::IS_PRIMARY && matches!(error.kind(), ClientErrorKind::NotEnoughSlivers) =>
+            {
+                tracing::info!(
+                    %blob_id,
+                    "not enough primary slivers; retrying the read with secondary slivers in case \
+                    the primaries were pruned"
+                );
+                self.request_slivers_and_decode::<Secondary>(
+                    certified_epoch,
+                    &metadata,
+                    consistency_check,
+                )
+                .await?
+            }
+            result => result?,
+        };
 
         Ok(blob)
     }
@@ -2140,6 +2190,118 @@ impl<T> WalrusNodeClient<T> {
             .into_parts();
 
         certificate
+    }
+
+    /// Triggers "keep secondaries" (KS) post-dissemination pruning for a blob.
+    ///
+    /// Requests a storage confirmation for the blob from every node of the current committee,
+    /// waiting at most `confirmation_timeout`. Only if the confirming nodes hold **all** shards,
+    /// the confirmations are aggregated into a certificate that is sent to every node. Nodes
+    /// with pruning enabled verify the certificate and then delete their primary slivers for the
+    /// blob, keeping the secondary slivers. Reads then fall back to decoding from secondaries.
+    ///
+    /// Waiting for all shards is required for safety: with up to `f` Byzantine shards that confirm
+    /// without storing, all `n` confirmations still guarantee `2f+1` stored secondary slivers. If
+    /// any shard does not confirm, nothing is pruned and the returned outcome says so.
+    pub async fn prune_primary_slivers(
+        &self,
+        blob_id: &BlobId,
+        blob_persistence_type: &BlobPersistenceType,
+        confirmation_timeout: Duration,
+    ) -> ClientResult<PrunePrimarySliversOutcome> {
+        let committees = self.get_committees().await?;
+        let epoch = committees.epoch();
+        let n_shards = usize::from(committees.n_shards().get());
+        let comms = self
+            .communication_factory
+            .node_read_communications(&committees, epoch)?;
+
+        let mut requests =
+            WeightedFutures::new(comms.iter().map(|node| {
+                node.get_confirmation_with_retries(blob_id, epoch, blob_persistence_type)
+            }));
+        let completed = requests
+            .execute_until(
+                &|weight| weight >= n_shards,
+                confirmation_timeout,
+                self.communication_limits.max_concurrent_sliver_reads,
+            )
+            .await;
+        let confirmations = requests.into_results();
+        let confirmed_shards: usize = confirmations
+            .iter()
+            .filter(|confirmation| confirmation.result.is_ok())
+            .map(|confirmation| confirmation.weight)
+            .sum();
+
+        if confirmed_shards < n_shards {
+            tracing::warn!(
+                %blob_id,
+                confirmed_shards,
+                n_shards,
+                ?completed,
+                "not all shards confirmed storing the blob; not pruning primary slivers"
+            );
+            return Ok(PrunePrimarySliversOutcome {
+                confirmed_shards,
+                n_shards,
+                node_results: vec![],
+            });
+        }
+
+        let certificate = self.confirmations_to_certificate(confirmations, &committees)?;
+
+        // Nodes accept the certificate only once they have processed the blob's certification
+        // event, which can lag behind the on-chain certification by a few checkpoints. Retry
+        // those nodes with backoff until `confirmation_timeout` has elapsed again.
+        let deadline = tokio::time::Instant::now() + confirmation_timeout;
+        let mut retry_delay = Duration::from_millis(500);
+        let mut pending: Vec<_> = comms.iter().collect();
+        let mut node_results = Vec::with_capacity(comms.len());
+        loop {
+            let results = futures::future::join_all(
+                pending
+                    .iter()
+                    .map(|node| node.prune_primary_slivers(blob_id, &certificate)),
+            )
+            .await;
+            let mut retry = vec![];
+            for (node, result) in pending.into_iter().zip(results) {
+                match result.result {
+                    Err(error)
+                        if error.is_blob_not_certified()
+                            && tokio::time::Instant::now() + retry_delay < deadline =>
+                    {
+                        tracing::debug!(
+                            node = result.node,
+                            "node has not seen the blob as certified yet; retrying"
+                        );
+                        retry.push(node);
+                    }
+                    other => {
+                        node_results.push((result.node, other.map_err(|error| error.to_string())))
+                    }
+                }
+            }
+            if retry.is_empty() {
+                break;
+            }
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
+            pending = retry;
+        }
+
+        tracing::info!(
+            %blob_id,
+            n_nodes = node_results.len(),
+            n_pruned = node_results.iter().filter(|(_, result)| result.is_ok()).count(),
+            "sent the full-dissemination certificate to all nodes"
+        );
+        Ok(PrunePrimarySliversOutcome {
+            confirmed_shards,
+            n_shards,
+            node_results,
+        })
     }
 
     /// Combines the received storage confirmations into a single certificate.
