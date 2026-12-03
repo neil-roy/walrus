@@ -109,5 +109,5 @@ echo "variant,mode,node,label,blob_id,prune_at_store,pairs,primary_recovered_s,s
 while read -r label b pr; do
   echo "$VARIANT,$MODE,$NODE,$label,$b,$pr,$(wc -w <<< "${pairs[$label]}"),${p_done[$label]:-},${s_done[$label]:-},${last_p[$label]},${last_s[$label]}" >> "$OUTDIR/repair.csv"
 done < "$OUTDIR/blobs"
-column -s, -t < "$OUTDIR/repair.csv"
+sed "s/,/ | /g" "$OUTDIR/repair.csv"
 echo "CSVs in $OUTDIR"

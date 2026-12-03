@@ -2,9 +2,11 @@
 """Markdown comparison report for a research/compare.sh output folder.
 
     python3 research/compare_report.py research/out/compare-<timestamp> > report.md
+    python3 research/compare_report.py pass1 pass2 pass3 > report.md   # several passes merged
 
-Reads <dir>/<variant>/<suite>/*.csv, <dir>/decode/decode.csv and <dir>/resources.csv; any missing piece
-is skipped. Times are medians over runs (min-max in brackets when there are several runs).
+Reads <dir>/<variant>/<suite>/*.csv, <dir>/decode*/decode.csv and <dir>/resources.csv; any missing piece
+is skipped. Times are medians over all runs of all passes (min-max in brackets). With several folders,
+a last section compares the passes with each other.
 """
 
 import csv
@@ -16,8 +18,18 @@ from pathlib import Path
 VARIANT_ORDER = ["upstream", "ks-off", "ks"]
 
 
-def rows(path):
-    return list(csv.DictReader(open(path))) if path.is_file() else []
+DIRS = []
+
+
+def rows(rel):
+    """Rows of <dir>/<rel> for every folder in DIRS, each tagged with its pass number in "_pass"."""
+    out = []
+    for i, d in enumerate(DIRS, 1):
+        for path in sorted(d.glob(str(rel))):
+            for r in csv.DictReader(open(path)):
+                r["_pass"] = i
+                out.append(r)
+    return out
 
 
 def num(value):
@@ -59,13 +71,13 @@ def table(header, body):
     return "\n".join(out)
 
 
-def variants_in(d):
-    found = [p.name for p in d.iterdir() if p.is_dir() and p.name in VARIANT_ORDER]
+def variants_in():
+    found = {p.name for d in DIRS for p in d.iterdir() if p.is_dir() and p.name in VARIANT_ORDER}
     return sorted(found, key=VARIANT_ORDER.index)
 
 
-def write_section(d, variants):
-    data = {v: rows(d / v / "write" / "write.csv") for v in variants}
+def write_section(variants):
+    data = {v: rows(Path(v) / "write" / "write.csv") for v in variants}
     if not any(data.values()):
         return None
     out = ["## Write path and time to confirmation",
@@ -100,10 +112,10 @@ def write_section(d, variants):
     return "\n".join(out)
 
 
-def storage_section(d, variants):
+def storage_section(variants):
     theory, blobs, disk = [], defaultdict(list), defaultdict(list)
     for v in variants:
-        base = d / v / "storage"
+        base = Path(v) / "storage"
         theory += rows(base / "storage-theory.csv")
         blobs[v] = rows(base / "storage-blobs.csv")
         disk[v] = rows(base / "storage-disk.csv")
@@ -150,26 +162,25 @@ def storage_section(d, variants):
     if any(disk.values()):
         body = []
         for v, rs in disk.items():
-            tot = defaultdict(int)
+            per_pass = defaultdict(lambda: defaultdict(int))
             for r in rs:
-                tot[r["when"]] += int(r["disk_bytes"])
-            if not tot:
-                continue
-            b = tot.get("before", 0)
-            body.append([v, fmt_bytes(b), f"+{tot.get('after_store', 0) - b:,}",
-                         f"+{tot.get('after_settle', 0) - b:,}"])
+                per_pass[r["_pass"]][r["when"]] += int(r["disk_bytes"])
+            for p, tot in sorted(per_pass.items()):
+                b = tot.get("before", 0)
+                body.append([v, p, fmt_bytes(b), f"+{tot.get('after_store', 0) - b:,}",
+                             f"+{tot.get('after_settle', 0) - b:,}"])
         out += ["### Disk (RocksDB directories of all nodes)",
                 "Growth while the storage suite ran. Coarse: includes WAL, event and metadata tables, and "
                 "RocksDB only frees deleted primaries when it compacts.", "",
-                table(["variant", "before", "after stores", "after settle"], body)]
+                table(["variant", "pass", "before", "after stores", "after settle"], body)]
     return "\n".join(out)
 
 
-def faults_section(d, variants):
+def faults_section(variants):
     body = []
     for v in variants:
-        for r in rows(d / v / "faults" / "faults.csv"):
-            body.append([v, r["nodes_down"], f"{r['shards_up']}/{r['n_shards']}",
+        for r in rows(Path(v) / "faults" / "faults.csv"):
+            body.append([v, r["_pass"], r["nodes_down"], f"{r['shards_up']}/{r['n_shards']}",
                          "OK" if r["read_ok"] == "1" else "FAIL", r["read_ms"],
                          "yes" if int(r["read_fallback"] or 0) else "",
                          "OK" if r["store_ok"] == "1" else "FAIL", r["store_ms"], r["prune_result"]])
@@ -179,15 +190,15 @@ def faults_section(d, variants):
                       "Nodes stopped one at a time. The read is of a blob stored with all nodes up (pruned "
                       "for ks); the store is of a new blob. Reads need n-2f primaries, or n-f secondaries "
                       "once pruned; stores need n-f shards; pruning needs all n.", "",
-                      table(["variant", "nodes down", "shards up", "read", "read ms", "secondary fallback",
+                      table(["variant", "pass", "nodes down", "shards up", "read", "read ms", "secondary fallback",
                              "store", "store ms", "prune"], body)])
 
 
-def repair_section(d, variants):
+def repair_section(variants):
     body = []
     for v in variants:
-        for r in rows(d / v / "repair" / "repair.csv"):
-            body.append([v, r["mode"], r["label"], r["prune_at_store"].replace(";", " "), r["pairs"],
+        for r in rows(Path(v) / "repair" / "repair.csv"):
+            body.append([v, r["_pass"], r["mode"], r["label"], r["prune_at_store"].replace(";", " "), r["pairs"],
                          r["primary_recovered_s"] or "never", r["secondary_recovered_s"] or "never",
                          f"{r['final_primary']}/{r['pairs']}", f"{r['final_secondary']}/{r['pairs']}"])
     if not body:
@@ -196,54 +207,89 @@ def repair_section(d, variants):
                       "Seconds until the node stored every primary / secondary sliver of the pairs it owns "
                       "(\"never\" = not within the timeout). A pruned blob's secondaries can't be "
                       "recovered because that needs the other nodes' primaries.", "",
-                      table(["variant", "mode", "blob", "prune at store", "pairs", "primaries back (s)",
+                      table(["variant", "pass", "mode", "blob", "prune at store", "pairs", "primaries back (s)",
                              "secondaries back (s)", "final primaries", "final secondaries"], body)])
 
 
-def decode_section(d):
-    rs = rows(d / "decode" / "decode.csv")
+def decode_section():
+    rs = rows(Path("decode*") / "decode.csv")
     if not rs:
         return None
     to_ms = {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1000.0}
     by = defaultdict(dict)
     for r in rs:
-        by[(int(r["n_shards"]), r["check"], r["size"])][r["axis"]] = float(r["time_mid"]) * to_ms.get(r["unit"], float("nan"))
+        by[(int(r["n_shards"]), r["check"], size_key(r["size"]))][r["axis"]] = float(r["time_mid"]) * to_ms.get(r["unit"], float("nan"))
     body = []
     for (n, check, size), v in sorted(by.items()):
         p, s = v.get("primary"), v.get("secondary")
-        body.append([n, size, check, f"{p:.3f}" if p else "–", f"{s:.3f}" if s else "–",
+        body.append([n, fmt_size(size), check, f"{p:.3f}" if p else "–", f"{s:.3f}" if s else "–",
                      f"{s / p:.2f}x" if p and s else "–"])
     return "\n".join(["## Client decode time (Criterion, offline)",
                       "Decoding from the minimum number of primary slivers (normal read) vs secondary "
-                      "slivers (read after pruning). Same code in both variants.", "",
+                      "slivers (read after pruning). Same code in both variants. A primary decode uses n-2f slivers "
+                      "of k_s symbols, a secondary decode n-f slivers of k_p symbols.", "",
                       table(["shards", "blob", "check", "primary ms", "secondary ms", "secondary/primary"], body)])
 
 
-def resources_section(d):
+def resources_section():
     body = []
-    for r in rows(d / "resources.csv"):
+    for r in rows(Path("resources.csv")):
         c0, c1 = num(r["cpu_s_before"]), num(r["cpu_s_after"])
-        body.append([r["variant"], r["suite"], r["wall_s"], f"{c1 - c0:.0f}" if c0 is not None and c1 is not None else "–",
+        body.append([r["variant"], r["_pass"], r["suite"], r["wall_s"], f"{c1 - c0:.0f}" if c0 is not None and c1 is not None else "–",
                      f"{int(r['rss_kb_after'] or 0) // 1024}"])
     if not body:
         return None
     return "\n".join(["## Node resources per suite",
                       "CPU seconds used by all walrus-node processes during the suite, and their total "
                       "resident memory at the end.", "",
-                      table(["variant", "suite", "wall s", "node CPU s", "node RSS MiB"], body)])
+                      table(["variant", "pass", "suite", "wall s", "node CPU s", "node RSS MiB"], body)])
+
+
+def size_key(label):
+    units = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}
+    for unit in ("KiB", "MiB", "GiB", "B"):
+        if label.endswith(unit):
+            return int(float(label[: -len(unit)]) * units[unit])
+    return int(label)
+
+
+def consistency_section(variants):
+    if len(DIRS) < 2:
+        return None
+    out = ["## Consistency across passes",
+           "Each pass is a fresh chain and deployment. Medians per pass for the 1 MiB blob, and the fault "
+           "thresholds, should agree if the results are reproducible.", ""]
+    body = []
+    for v in variants:
+        w = [r for r in rows(Path(v) / "write" / "write.csv") if r["size_bytes"] == "1048576" and r["roundtrip"] == "OK"]
+        f = rows(Path(v) / "faults" / "faults.csv")
+        for p in range(1, len(DIRS) + 1):
+            wp = [r for r in w if r["_pass"] == p]
+            fp = [r for r in f if r["_pass"] == p]
+            last_store = min((int(r["shards_up"]) for r in fp if r["store_ok"] == "1"), default=None)
+            last_read = min((int(r["shards_up"]) for r in fp if r["read_ok"] == "1"), default=None)
+            if not wp and not fp:
+                continue
+            body.append([v, p, summary(r["to_certified_ms"] for r in wp), summary(r["prune_ms"] for r in wp),
+                         summary(r["read_wall_ms"] for r in wp), last_store or "–", last_read or "–"])
+    out.append(table(["variant", "pass", "to confirmation (1 MiB)", "prune", "read",
+                      "fewest shards up with store OK", "fewest shards up with read OK"], body))
+    return "\n".join(out)
 
 
 def main():
-    d = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
-    variants = variants_in(d)
-    print(f"# Walrus vs KS pruning: benchmark report\n\nFolder: `{d}`  ")
-    meta = d / "meta.txt"
-    if meta.is_file():
-        print("```\n" + meta.read_text().strip() + "\n```")
+    DIRS.extend(Path(a) for a in (sys.argv[1:] or ["."]))
+    variants = variants_in()
+    print("# Walrus vs KS pruning: benchmark report\n\nFolders: " + ", ".join(f"`{d}`" for d in DIRS) + "  ")
+    for d in DIRS:
+        meta = d / "meta.txt"
+        if meta.is_file():
+            print("```\n" + meta.read_text().strip() + "\n```")
     print("\nVariants: **upstream** = original Walrus; **ks-off** = the fork without pruning (cost of the "
           "code alone); **ks** = the fork with nodes pruning and `walrus store` pruning automatically.\n")
-    for section in (write_section(d, variants), storage_section(d, variants), faults_section(d, variants),
-                    repair_section(d, variants), decode_section(d), resources_section(d)):
+    for section in (write_section(variants), storage_section(variants), faults_section(variants),
+                    repair_section(variants), decode_section(), consistency_section(variants),
+                    resources_section()):
         if section:
             print(section + "\n")
 

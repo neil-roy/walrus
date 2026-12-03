@@ -8,8 +8,8 @@
 # Decoding is the same code in both variants (the fork didn't change it), so this runs only in the fork,
 # whose bench file also has the secondary-sliver case (crates/walrus-core/benches/blob_encoding.rs).
 # A primary decode needs n-2f slivers of k_s symbols, a secondary decode n-f slivers of k_p symbols.
-# default check: primaries skip re-encoding the systematic slivers, secondaries always re-encode the
-# blob to verify it, so secondary reads are expected to be slower on the client.
+# Consistency checks: skip = decode only; default = also verify against the metadata (primaries can
+# skip re-encoding their systematic slivers); strict = re-encode the blob and compare the blob ID.
 # Raw output: OUTDIR/decode-<shards>.log. CSV: OUTDIR/decode.csv. Criterion HTML: target/criterion/.
 set -u
 source "$(dirname "$0")/env.sh"
