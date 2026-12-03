@@ -389,7 +389,16 @@ impl ClientCommandRunner {
             CliCommands::Store {
                 files,
                 common_options,
-            } => self.store(files, common_options.try_into()?).await,
+                prune,
+                prune_timeout,
+            } => {
+                self.store(
+                    files,
+                    common_options.try_into()?,
+                    prune.then_some(prune_timeout),
+                )
+                .await
+            }
 
             CliCommands::StoreQuilt {
                 paths,
@@ -846,6 +855,7 @@ impl ClientCommandRunner {
             child_process_uploads,
             internal_run,
         }: StoreOptions,
+        prune_timeout: Option<Duration>,
     ) -> Result<()> {
         epoch_arg.exactly_one_is_some()?;
         if encoding_type.is_some_and(|encoding| !encoding.is_supported()) {
@@ -860,10 +870,16 @@ impl ClientCommandRunner {
 
         let encoding_type = encoding_type.unwrap_or(DEFAULT_ENCODING);
 
+        // Pruning needs confirmations from all shards, so it must run in the process that also
+        // finishes the tail uploads. A child upload process is only spawned without pruning, and
+        // is not passed the flag, so it never prunes either.
+        let prune_timeout = prune_timeout.filter(|_| !internal_run);
+
         let config = self.config?;
         let child_process_uploads = child_process_uploads
             .unwrap_or_else(|| default_child_process_uploads(&config))
-            && !internal_run;
+            && !internal_run
+            && prune_timeout.is_none();
         let wallet = self.wallet?;
         let active_address = wallet.active_address();
         let mut client_created_in_bg = WalrusNodeClientCreatedInBackground::new(
@@ -1163,7 +1179,90 @@ impl ClientCommandRunner {
         {
             print_download_urls_for_blobs(&results, aggregator_url);
         }
+
+        if let Some(prune_timeout) = prune_timeout {
+            Self::prune_after_store(
+                client_created_in_bg.client().await?,
+                &results,
+                prune_timeout,
+                self.json,
+            )
+            .await;
+        }
         Ok(())
+    }
+
+    /// Prunes the primary slivers of the newly stored blobs ("keep secondaries" pruning).
+    ///
+    /// Runs after the store has certified the blobs and finished all uploads. Failures are logged
+    /// and reported but never returned: the blobs are stored either way.
+    async fn prune_after_store(
+        client: &WalrusNodeClient<SuiContractClient>,
+        results: &[sdk_responses::BlobStoreResultWithPath],
+        prune_timeout: Duration,
+        json: bool,
+    ) {
+        let blobs_to_prune: Vec<_> = results
+            .iter()
+            .filter_map(|result| match &result.blob_store_result {
+                sdk_responses::BlobStoreResult::NewlyCreated { blob_object, .. } => {
+                    let persistence = if blob_object.deletable {
+                        BlobPersistenceType::Deletable {
+                            object_id: blob_object.id.into(),
+                        }
+                    } else {
+                        BlobPersistenceType::Permanent
+                    };
+                    Some((blob_object.blob_id, persistence))
+                }
+                _ => None,
+            })
+            .collect();
+
+        let outcomes = futures::future::join_all(blobs_to_prune.iter().map(
+            |(blob_id, persistence)| async move {
+                let start = std::time::Instant::now();
+                let outcome = client
+                    .prune_primary_slivers(blob_id, persistence, prune_timeout)
+                    .await;
+                (*blob_id, outcome, start.elapsed())
+            },
+        ))
+        .await;
+
+        for (blob_id, outcome, duration) in outcomes {
+            match outcome {
+                Ok(outcome) => {
+                    tracing::info!(
+                        %blob_id,
+                        ?duration,
+                        confirmed_shards = outcome.confirmed_shards,
+                        n_shards = outcome.n_shards,
+                        n_nodes_pruned = outcome.n_nodes_pruned(),
+                        "finished pruning primary slivers after store"
+                    );
+                    if !json {
+                        PrunePrimarySliversOutput::new(blob_id, outcome).print_cli_output();
+                        println!("  pruning took {duration:.2?}");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %blob_id,
+                        ?duration,
+                        %error,
+                        "failed to prune primary slivers after store; the blob stays fully stored"
+                    );
+                    if !json {
+                        println!(
+                            "{} could not prune the primary slivers of blob {blob_id}: {error}; \
+                            the blob stays fully stored",
+                            warning()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[tracing::instrument(skip_all)]

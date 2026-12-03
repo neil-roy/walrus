@@ -233,6 +233,31 @@ pub enum CliCommands {
         #[command(flatten)]
         #[serde(flatten)]
         common_options: CommonStoreOptions,
+        /// Prune the primary slivers of newly stored blobs right after storing them
+        /// (experimental "keep secondaries" pruning).
+        ///
+        /// After the blobs are certified and all uploads have finished, the client requests
+        /// storage confirmations from all storage nodes. Only if the confirming nodes hold *all*
+        /// shards, it sends the resulting certificate to every node; nodes that set
+        /// `enable_primary_sliver_pruning` then delete their primary slivers and keep the
+        /// secondary slivers. Pruning never makes the store fail: if not all shards confirm, or a
+        /// node rejects the request, the blob simply stays fully stored.
+        ///
+        /// Enabled by default. Use `--prune=false` to only store the blobs.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_value_t = true,
+            default_missing_value = "true",
+            value_parser = clap::value_parser!(bool)
+        )]
+        #[serde(default = "default::prune_after_store")]
+        prune: bool,
+        /// Maximum time to wait for storage confirmations from all storage nodes when pruning
+        /// after the store.
+        #[arg(long, value_parser = humantime::parse_duration, default_value = "30s")]
+        #[serde(default = "default::prune_confirmation_timeout")]
+        prune_timeout: Duration,
     },
     /// Store files as a quilt.
     #[command(alias("write-quilt"))]
@@ -1957,6 +1982,10 @@ pub(crate) mod default {
         Duration::from_secs(30)
     }
 
+    pub(crate) fn prune_after_store() -> bool {
+        true
+    }
+
     pub(crate) fn bind_address() -> SocketAddr {
         "127.0.0.1:31415"
             .parse()
@@ -2057,6 +2086,8 @@ mod tests {
                 child_process_uploads: None,
                 internal_run: false,
             },
+            prune: true,
+            prune_timeout: default::prune_confirmation_timeout(),
         })
     }
 
