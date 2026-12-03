@@ -94,7 +94,10 @@ fn blob_decoding(c: &mut Criterion) {
     for (blob_size, size_str) in BLOB_SIZES {
         let blob = random_data((*blob_size).try_into().unwrap());
         group.throughput(criterion::Throughput::Bytes(*blob_size));
-        let (sliver_pairs, metadata) = config.encode_with_metadata(blob.clone()).unwrap();
+        // With few shards, the largest sizes exceed the maximum blob size; skip those.
+        let Ok((sliver_pairs, metadata)) = config.encode_with_metadata(blob.clone()) else {
+            continue;
+        };
         let primary_slivers_for_decoding: Vec<_> = random_subset(
             sliver_pairs.iter().map(|p| p.primary.clone()),
             config.n_primary_source_symbols().get().into(),
