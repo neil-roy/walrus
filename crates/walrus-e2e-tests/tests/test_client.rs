@@ -425,6 +425,182 @@ async fn run_store_and_read_with_crash_failures(
     basic_store_and_read(&client, 4, data_length, upload_relay_client, pre_read_hook).await
 }
 
+/// "Keep secondaries" post-dissemination pruning: once all shards have confirmed a blob, every
+/// node drops its primary slivers, and the blob stays readable from the secondary slivers.
+#[ignore = "ignore E2E tests by default"]
+#[walrus_simtest]
+async fn test_prune_primary_slivers_keeps_blob_readable() -> TestResult {
+    walrus_test_utils::init_tracing();
+
+    let (_sui_cluster_handle, cluster, client, _, _) =
+        test_cluster::E2eTestSetupBuilder::new().build().await?;
+
+    let data = walrus_test_utils::random_data(31_415);
+    let store_args = StoreArgs::default_with_epochs(1).no_store_optimizations();
+    let results = client
+        .as_ref()
+        .reserve_and_store_blobs_retry_committees(vec![data.clone()], vec![], &store_args)
+        .await?;
+    let BlobStoreResult::NewlyCreated { blob_object, .. } = &results[0] else {
+        panic!("expected a newly created blob, got {:?}", results[0]);
+    };
+    let blob_id = blob_object.blob_id;
+    let blob_persistence_type = if blob_object.deletable {
+        BlobPersistenceType::Deletable {
+            object_id: blob_object.id.into(),
+        }
+    } else {
+        BlobPersistenceType::Permanent
+    };
+
+    // Before pruning, every node stores both slivers on every shard.
+    for node in &cluster.nodes {
+        let storage_node = node.storage_node();
+        assert!(!storage_node.is_primary_pruned(&blob_id)?);
+    }
+
+    let outcome = client
+        .as_ref()
+        .prune_primary_slivers(&blob_id, &blob_persistence_type, Duration::from_secs(60))
+        .await?;
+    assert!(outcome.all_shards_confirmed(), "{outcome:?}");
+    assert_eq!(outcome.n_nodes_pruned(), cluster.nodes.len(), "{outcome:?}");
+
+    for node in &cluster.nodes {
+        let storage_node = node.storage_node();
+        assert!(storage_node.is_primary_pruned(&blob_id)?);
+        let n_shards = storage_node.existing_shards().await.len();
+        let (n_primary, n_secondary) = storage_node.sliver_counts_for_blob(&blob_id).await?;
+        assert_eq!(n_primary, 0, "all primary slivers must be pruned");
+        assert_eq!(n_secondary, n_shards, "all secondary slivers must be kept");
+    }
+
+    // A primary read falls back to decoding from secondary slivers.
+    assert_eq!(client.as_ref().read_blob::<Primary>(&blob_id).await?, data);
+    assert_eq!(
+        client.as_ref().read_blob::<Secondary>(&blob_id).await?,
+        data
+    );
+
+    // Pruning is idempotent.
+    let outcome = client
+        .as_ref()
+        .prune_primary_slivers(&blob_id, &blob_persistence_type, Duration::from_secs(60))
+        .await?;
+    assert_eq!(outcome.n_nodes_pruned(), cluster.nodes.len(), "{outcome:?}");
+    assert_eq!(client.as_ref().read_blob::<Primary>(&blob_id).await?, data);
+
+    Ok(())
+}
+
+/// Stores one fresh blob and returns its ID and persistence type (helper for the KS tests).
+async fn store_blob_for_pruning(
+    client: &WalrusNodeClient<SuiContractClient>,
+    data: &[u8],
+) -> TestResult<(BlobId, BlobPersistenceType)> {
+    let store_args = StoreArgs::default_with_epochs(1).no_store_optimizations();
+    let results = client
+        .reserve_and_store_blobs_retry_committees(vec![data.to_vec()], vec![], &store_args)
+        .await?;
+    let BlobStoreResult::NewlyCreated { blob_object, .. } = &results[0] else {
+        panic!("expected a newly created blob, got {:?}", results[0]);
+    };
+    let persistence = if blob_object.deletable {
+        BlobPersistenceType::Deletable {
+            object_id: blob_object.id.into(),
+        }
+    } else {
+        BlobPersistenceType::Permanent
+    };
+    Ok((blob_object.blob_id, persistence))
+}
+
+/// KS safety: if any shard does not confirm (here node 0, which owns 1 of 13 shards, is down),
+/// the client must not send a prune certificate, and no node may drop its primaries.
+#[ignore = "ignore E2E tests by default"]
+#[walrus_simtest]
+async fn test_prune_primary_slivers_refused_when_a_node_is_down() -> TestResult {
+    walrus_test_utils::init_tracing();
+
+    let (_sui_cluster_handle, mut cluster, client, _, _) =
+        test_cluster::E2eTestSetupBuilder::new().build().await?;
+    let data = walrus_test_utils::random_data(20_000);
+    let (blob_id, persistence) = store_blob_for_pruning(client.as_ref(), &data).await?;
+
+    cluster.cancel_node(0);
+
+    let outcome = client
+        .as_ref()
+        .prune_primary_slivers(&blob_id, &persistence, Duration::from_secs(10))
+        .await?;
+    assert!(!outcome.all_shards_confirmed(), "{outcome:?}");
+    assert_eq!(outcome.n_shards, 13, "{outcome:?}");
+    assert_eq!(outcome.confirmed_shards, 12, "{outcome:?}");
+    assert!(outcome.node_results.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.n_nodes_pruned(), 0);
+
+    for node in cluster.nodes.iter().skip(1) {
+        let storage_node = node.storage_node();
+        assert!(!storage_node.is_primary_pruned(&blob_id)?);
+        let n_shards = storage_node.existing_shards().await.len();
+        let (n_primary, n_secondary) = storage_node.sliver_counts_for_blob(&blob_id).await?;
+        assert_eq!((n_primary, n_secondary), (n_shards, n_shards));
+    }
+    assert_eq!(client.as_ref().read_blob::<Primary>(&blob_id).await?, data);
+    Ok(())
+}
+
+/// KS has zero slack: with 13 shards (f = 4) a pruned blob needs 2f+1 = 9 secondaries. It still
+/// reads with f = 4 shards down (node 4), but not with f+1 = 5 down (nodes 0 and 4), whereas an
+/// unpruned RS2 blob still reads with 5 down (it needs only n-2f = 5 primaries).
+#[ignore = "ignore E2E tests by default"]
+#[walrus_simtest]
+async fn test_pruned_blob_tolerates_f_but_not_f_plus_one_failed_shards() -> TestResult {
+    walrus_test_utils::init_tracing();
+
+    let (_sui_cluster_handle, mut cluster, client, _, _) =
+        test_cluster::E2eTestSetupBuilder::new().build().await?;
+    let pruned_data = walrus_test_utils::random_data(25_000);
+    let unpruned_data = walrus_test_utils::random_data(25_001);
+    let (pruned_id, persistence) = store_blob_for_pruning(client.as_ref(), &pruned_data).await?;
+    let (unpruned_id, _) = store_blob_for_pruning(client.as_ref(), &unpruned_data).await?;
+
+    let outcome = client
+        .as_ref()
+        .prune_primary_slivers(&pruned_id, &persistence, Duration::from_secs(60))
+        .await?;
+    assert_eq!(outcome.n_nodes_pruned(), cluster.nodes.len(), "{outcome:?}");
+
+    // f = 4 shards down: still readable from 9 secondaries.
+    cluster.cancel_node(4);
+    assert_eq!(
+        client.as_ref().read_blob::<Primary>(&pruned_id).await?,
+        pruned_data
+    );
+    assert_eq!(
+        client.as_ref().read_blob::<Secondary>(&pruned_id).await?,
+        pruned_data
+    );
+
+    // f+1 = 5 shards down: only 8 secondaries remain, so the pruned blob is unreadable...
+    cluster.cancel_node(0);
+    let error = client
+        .as_ref()
+        .read_blob::<Primary>(&pruned_id)
+        .await
+        .expect_err("a pruned blob must not be readable with f+1 shards down");
+    assert!(
+        matches!(error.kind(), ClientErrorKind::NotEnoughSlivers),
+        "unexpected error: {error:?}"
+    );
+    // ...while the unpruned blob still decodes from 8 primaries (5 needed).
+    assert_eq!(
+        client.as_ref().read_blob::<Primary>(&unpruned_id).await?,
+        unpruned_data
+    );
+    Ok(())
+}
+
 async_param_test! {
     #[ignore = "ignore E2E tests by default"]
     #[walrus_simtest]
