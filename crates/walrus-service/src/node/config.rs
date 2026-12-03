@@ -288,6 +288,15 @@ pub struct StorageNodeConfig {
     /// Disable the event-blob writer
     #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub disable_event_blob_writer: bool,
+    /// Enables the experimental "keep secondaries" (KS) post-dissemination pruning.
+    ///
+    /// When enabled, the node accepts a full-dissemination certificate (a storage confirmation
+    /// certificate whose signers hold *all* shards) for a certified blob and then deletes its
+    /// primary slivers for that blob, keeping only the secondary slivers. The blob then remains
+    /// decodable from any `2f+1` secondary slivers. This trades RS2's cheap sliver recovery for
+    /// about 3x lower sliver storage, and it leaves no slack beyond `f` faulty shards.
+    #[serde(default, skip_serializing_if = "defaults::is_default")]
+    pub enable_primary_sliver_pruning: bool,
     /// The commission rate of the storage node, in basis points.
     #[serde(default = "defaults::commission_rate")]
     pub commission_rate: u16,
@@ -535,6 +544,7 @@ impl Default for StorageNodeConfig {
                 max_checkpoint_lag: 1500,
             },
             disable_event_blob_writer: Default::default(),
+            enable_primary_sliver_pruning: false,
             commission_rate: defaults::commission_rate(),
             voting_params: VotingParamsConfig {
                 voting_prices: VotingPrices {

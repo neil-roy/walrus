@@ -1092,6 +1092,32 @@ impl BlobSynchronizer {
     ) -> Result<(), RecoverSliverError> {
         let histograms = &self.metrics().recover_blob_part_duration_seconds;
 
+        // Blobs whose primary slivers were pruned ("keep secondaries" pruning) only keep their
+        // secondary slivers; recovering the primaries would undo the pruning.
+        let primary_pruned = {
+            let storage = self.storage().clone();
+            let blob_id = self.blob_id;
+            tokio::task::spawn_blocking(move || storage.is_primary_pruned(&blob_id))
+                .map(utils::unwrap_or_resume_unwind)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        ?error,
+                        "failed to check whether primaries were pruned; recovering both slivers"
+                    );
+                    false
+                })
+        };
+
+        if primary_pruned {
+            tracing::debug!(%shard, "primary slivers were pruned; recovering only the secondary");
+            self.clone()
+                .recover_sliver::<Secondary>(shard, metadata.clone())
+                .observe_future(histograms.clone(), labels_from_sliver_result::<Secondary>)
+                .await?;
+            return Ok(());
+        }
+
         future::try_join(
             self.clone()
                 .recover_sliver::<Primary>(shard, metadata.clone())

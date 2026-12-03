@@ -4,7 +4,7 @@
 //! Walrus storage node.
 
 use std::{
-    collections::{BTreeMap, hash_map::Entry},
+    collections::{BTreeMap, HashSet, hash_map::Entry},
     future::Future,
     num::{NonZero, NonZeroU16, NonZeroUsize},
     path::PathBuf,
@@ -89,6 +89,7 @@ use walrus_core::{
     messages::{
         BlobPersistenceType,
         Confirmation,
+        ConfirmationCertificate,
         InvalidBlobIdAttestation,
         InvalidBlobIdMsg,
         ProtocolMessage,
@@ -151,6 +152,7 @@ use self::{
         InconsistencyProofError,
         IndexOutOfRange,
         InvalidEpochError,
+        PrunePrimarySliversError,
         RetrieveMetadataError,
         RetrieveSliverError,
         RetrieveSymbolError,
@@ -422,6 +424,18 @@ pub trait ServiceState {
         signed_request: SignedSyncShardRequest,
     ) -> impl Future<Output = Result<SyncShardResponse, SyncShardServiceError>> + Send;
 
+    /// Prunes the primary slivers of a blob on this node ("keep secondaries" post-dissemination
+    /// pruning), given a certificate showing that all shards confirmed storing the blob.
+    ///
+    /// Returns the number of primary slivers that were deleted.
+    fn prune_primary_slivers(
+        &self,
+        _blob_id: &BlobId,
+        _certificate: ConfirmationCertificate,
+    ) -> impl Future<Output = Result<usize, PrunePrimarySliversError>> + Send {
+        async { Err(PrunePrimarySliversError::Disabled) }
+    }
+
     /// Sets a deferral window for recovery for the specified blob ID.
     fn set_recovery_deferral(
         &self,
@@ -688,6 +702,9 @@ pub struct StorageNodeInner {
     recovery_deferral_notify: Arc<Notify>,
     recovery_deferral_cleanup_token: CancellationToken,
     live_upload_deferral_config: LiveUploadDeferralConfig,
+    // Whether the node accepts "keep secondaries" pruning requests; see
+    // [`StorageNodeConfig::enable_primary_sliver_pruning`].
+    enable_primary_sliver_pruning: bool,
     sliver_ref_cache: Cache<SliverRefCacheKey, Arc<RwLock<Weak<Sliver>>>>,
     #[cfg_attr(any(test, msim), allow(dead_code))]
     epoch_state_consistency_config: EpochStateConsistencyConfig,
@@ -897,6 +914,7 @@ impl StorageNode {
             recovery_deferral_notify: Arc::new(Notify::new()),
             recovery_deferral_cleanup_token: CancellationToken::new(),
             live_upload_deferral_config: config.live_upload_deferral.clone(),
+            enable_primary_sliver_pruning: config.enable_primary_sliver_pruning,
             sliver_ref_cache: Cache::builder()
                 .name("sliver-refs")
                 .eviction_policy(EvictionPolicy::lru())
@@ -1152,6 +1170,29 @@ impl StorageNode {
     /// of the local shard storage.
     pub async fn existing_shards(&self) -> Vec<ShardIndex> {
         self.inner.storage.existing_shards().await
+    }
+
+    /// Returns how many of the node's existing shards store the primary and the secondary sliver
+    /// of the blob, respectively.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn sliver_counts_for_blob(&self, blob_id: &BlobId) -> anyhow::Result<(usize, usize)> {
+        let mut n_primary = 0;
+        let mut n_secondary = 0;
+        for shard_storage in self.inner.storage.existing_shard_storages().await {
+            if shard_storage.is_sliver_type_stored(blob_id, SliverType::Primary)? {
+                n_primary += 1;
+            }
+            if shard_storage.is_sliver_type_stored(blob_id, SliverType::Secondary)? {
+                n_secondary += 1;
+            }
+        }
+        Ok((n_primary, n_secondary))
+    }
+
+    /// Returns true if the node pruned the primary slivers of the blob.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn is_primary_pruned(&self, blob_id: &BlobId) -> anyhow::Result<bool> {
+        Ok(self.inner.storage.is_primary_pruned(blob_id)?)
     }
 
     /// Returns the pending event counter for blob events.
@@ -2240,15 +2281,37 @@ impl StorageNodeInner {
         Ok(())
     }
 
+    /// Returns which slivers must be present for the blob to count as stored on a shard.
+    ///
+    /// Blobs whose primary slivers were pruned only need their secondary slivers; this keeps
+    /// storage confirmations, blob sync, and node recovery from re-fetching pruned primaries.
+    fn required_slivers(&self, blob_id: &BlobId) -> anyhow::Result<RequiredSlivers> {
+        Ok(if self.storage.is_primary_pruned(blob_id)? {
+            RequiredSlivers::SecondaryOnly
+        } else {
+            RequiredSlivers::Pair
+        })
+    }
+
     #[tracing::instrument(skip_all)]
     async fn is_stored_at_specific_shards(
         &self,
         blob_id: &BlobId,
         shards: &[ShardIndex],
     ) -> anyhow::Result<bool> {
+        let required = match self.required_slivers(blob_id) {
+            Ok(required) => required,
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "failed to check whether the blob's primaries were pruned"
+                );
+                return Ok(false);
+            }
+        };
         match self
             .storage
-            .contains_slivers_in_all(blob_id, shards, RequiredSlivers::Pair)
+            .contains_slivers_in_all(blob_id, shards, required)
             .await
         {
             Ok(is_stored) => Ok(is_stored),
@@ -2334,13 +2397,12 @@ impl StorageNodeInner {
         blob_id: &BlobId,
         active_shard_storages: &[Arc<ShardStorage>],
     ) -> anyhow::Result<bool> {
-        Ok(self
-            .storage
-            .contains_sliver_pairs_in_all_snapshot(
-                blob_id,
-                active_shard_storages,
-                RequiredSlivers::Pair,
-            )?)
+        let required = self.required_slivers(blob_id)?;
+        Ok(self.storage.contains_sliver_pairs_in_all_snapshot(
+            blob_id,
+            active_shard_storages,
+            required,
+        )?)
     }
 
     pub(crate) fn storage(&self) -> &Storage {
@@ -2406,6 +2468,132 @@ impl StorageNodeInner {
             .wait_for(|event_epoch| event_epoch.is_some_and(|event_epoch| event_epoch >= epoch))
             .await?;
         Ok(event_epoch.expect("the awaited value is Some by the wait_for predicate"))
+    }
+
+    /// Checks that `certificate` is a valid storage-confirmation certificate for `blob_id` in the
+    /// current epoch whose signers hold *all* shards.
+    ///
+    /// Requiring all shards is what makes "keep secondaries" pruning safe under the Byzantine
+    /// model: up to `f` shards may have confirmed without storing anything, which still leaves
+    /// `n - f = 2f + 1` stored secondary slivers, exactly enough to decode. Any weaker quorum can
+    /// leave fewer than `2f + 1` secondaries.
+    ///
+    /// Returns the persistence type (permanent, or a specific deletable object) that the
+    /// confirmations were signed for.
+    fn verify_full_dissemination_certificate(
+        &self,
+        blob_id: &BlobId,
+        certificate: &ConfirmationCertificate,
+    ) -> Result<BlobPersistenceType, PrunePrimarySliversError> {
+        let committees = self.committee_service.active_committees();
+        let committee = committees.current_committee();
+
+        let mut seen_signers = HashSet::with_capacity(certificate.signers.len());
+        let mut signer_public_keys = Vec::with_capacity(certificate.signers.len());
+        let mut signed_shards = 0usize;
+        for &signer in &certificate.signers {
+            if !seen_signers.insert(signer) {
+                return Err(PrunePrimarySliversError::InvalidCertificate(format!(
+                    "duplicate signer index {signer}"
+                )));
+            }
+            let member = committee
+                .members()
+                .get(usize::from(signer))
+                .ok_or_else(|| {
+                    PrunePrimarySliversError::InvalidCertificate(format!(
+                        "signer index {signer} is out of range for the committee"
+                    ))
+                })?;
+            signed_shards += member.shard_ids.len();
+            signer_public_keys.push(member.public_key.clone());
+        }
+
+        let n_shards = usize::from(committee.n_shards().get());
+        ensure!(
+            signed_shards == n_shards,
+            PrunePrimarySliversError::IncompleteCertificate {
+                signed_shards,
+                n_shards,
+            }
+        );
+
+        let confirmation: Confirmation = certificate
+            .verify_signature_and_get_message(&signer_public_keys)
+            .map_err(|error| PrunePrimarySliversError::InvalidCertificate(error.to_string()))?;
+        let message = confirmation.as_ref();
+
+        ensure!(
+            message.epoch() == committee.epoch,
+            PrunePrimarySliversError::EpochMismatch {
+                certificate_epoch: message.epoch(),
+                current_epoch: committee.epoch,
+            }
+        );
+        ensure!(
+            message.contents().blob_id == *blob_id,
+            PrunePrimarySliversError::InvalidCertificate(format!(
+                "the certificate is for blob {}",
+                message.contents().blob_id
+            ))
+        );
+        Ok(message.contents().blob_type)
+    }
+
+    /// Checks that the blob's data cannot have been deleted since the certificate's
+    /// confirmations were signed.
+    ///
+    /// Confirmations name the epoch, the blob and a persistence type, but not when within the
+    /// epoch they were signed. A node that deletes blob data as soon as the last registration of
+    /// a blob is deleted (`enable_immediate_data_deletion`) could otherwise accept a replayed
+    /// certificate after the blob was deleted and re-registered in the same epoch, before the
+    /// new upload reached every shard.
+    ///
+    /// - For a deletable object: the object must still be registered and belong to this blob.
+    ///   Objects are never re-created, so the blob has had a valid registration since the
+    ///   confirmations were signed, and its data was never deleted in between.
+    /// - For a permanent blob: the type does not identify a registration (nodes sign it while any
+    ///   registration exists), so it is only accepted when data is never deleted mid-epoch.
+    fn check_certificate_registration_is_current(
+        &self,
+        blob_id: &BlobId,
+        blob_type: &BlobPersistenceType,
+    ) -> Result<(), PrunePrimarySliversError> {
+        match blob_type {
+            BlobPersistenceType::Deletable { object_id } => {
+                let sui_object_id = (*object_id).into();
+                let is_current = if let Some(per_object_info) = self
+                    .storage
+                    .get_per_object_info(&sui_object_id)
+                    .context("database error when checking per object info")?
+                {
+                    per_object_info.blob_id() == *blob_id
+                        && per_object_info.is_registered(self.current_committee_epoch())
+                } else if let Some(pooled_info) = self
+                    .storage
+                    .get_per_object_pooled_info(&sui_object_id)
+                    .context("database error when checking per object pooled info")?
+                {
+                    // Deleted pooled blobs are removed from the table entirely, so presence
+                    // implies the object is registered.
+                    pooled_info.blob_id() == *blob_id
+                } else {
+                    false
+                };
+                ensure!(is_current, PrunePrimarySliversError::RegistrationNotCurrent);
+            }
+            BlobPersistenceType::Permanent => {
+                let deletes_immediately = self.garbage_collection_config.enable_data_deletion
+                    && self
+                        .garbage_collection_config
+                        .enable_immediate_data_deletion;
+                ensure!(
+                    !deletes_immediately,
+                    PrunePrimarySliversError::ObjectCertificateRequired
+                );
+            }
+        }
+        Ok(())
     }
 
     fn current_committee_epoch(&self) -> Epoch {
@@ -3019,12 +3207,23 @@ impl StorageNodeInner {
             .await?;
 
         let blob_id = *blob_id;
+        let storage = self.storage.clone();
 
         let result = tokio::task::spawn_blocking(move || {
-            shard_storage
+            match shard_storage
                 .get_sliver(&blob_id, sliver_type)
                 .context("unable to retrieve sliver")?
-                .ok_or(RetrieveSliverError::Unavailable)
+            {
+                Some(sliver) => Ok(sliver),
+                None if sliver_type == SliverType::Primary
+                    && storage
+                        .is_primary_pruned(&blob_id)
+                        .context("unable to check whether the primary sliver was pruned")? =>
+                {
+                    Err(RetrieveSliverError::Pruned)
+                }
+                None => Err(RetrieveSliverError::Unavailable),
+            }
         })
         .await;
 
@@ -3510,6 +3709,14 @@ impl ServiceState for StorageNode {
             .verify_inconsistency_proof(blob_id, inconsistency_proof)
     }
 
+    fn prune_primary_slivers(
+        &self,
+        blob_id: &BlobId,
+        certificate: ConfirmationCertificate,
+    ) -> impl Future<Output = Result<usize, PrunePrimarySliversError>> + Send {
+        self.inner.prune_primary_slivers(blob_id, certificate)
+    }
+
     fn retrieve_multiple_recovery_symbols(
         &self,
         blob_id: &BlobId,
@@ -3760,6 +3967,20 @@ impl ServiceState for StorageNodeInner {
             }
         );
 
+        if sliver.r#type() == SliverType::Primary
+            && self
+                .storage
+                .is_primary_pruned(&blob_id)
+                .context("unable to check whether the primary sliver was pruned")?
+        {
+            tracing::debug!(
+                %blob_id,
+                ?sliver_pair_index,
+                "not storing primary sliver: the blob's primary slivers were pruned"
+            );
+            return Ok(false);
+        }
+
         let (metadata_persisted, persisted) = self
             .resolve_metadata_for_sliver(&blob_id, intent.is_pending())
             .await?;
@@ -3924,6 +4145,60 @@ impl ServiceState for StorageNodeInner {
 
         let message = InvalidBlobIdMsg::new(self.current_committee_epoch(), blob_id.to_owned());
         Ok(sign_message(message, self.protocol_key_pair.clone()).await?)
+    }
+
+    #[tracing::instrument(skip_all, fields(walrus.blob_id = %blob_id))]
+    async fn prune_primary_slivers(
+        &self,
+        blob_id: &BlobId,
+        certificate: ConfirmationCertificate,
+    ) -> Result<usize, PrunePrimarySliversError> {
+        ensure!(
+            self.enable_primary_sliver_pruning,
+            PrunePrimarySliversError::Disabled
+        );
+        ensure!(
+            self.is_blob_certified(blob_id)?,
+            PrunePrimarySliversError::NotCertified
+        );
+
+        let blob_type = self.verify_full_dissemination_certificate(blob_id, &certificate)?;
+        self.check_certificate_registration_is_current(blob_id, &blob_type)?;
+
+        // Never drop primaries unless this node really holds the secondaries that replace them:
+        // the safety argument for pruning assumes every honest signer stores its secondaries.
+        let owned_shards = self.owned_shards_at_latest_epoch();
+        ensure!(
+            self.storage
+                .contains_slivers_in_all(blob_id, &owned_shards, RequiredSlivers::SecondaryOnly)
+                .await
+                .context("database error when checking secondary slivers")?,
+            PrunePrimarySliversError::SecondarySliversNotStored
+        );
+
+        let mut shard_storages = Vec::with_capacity(owned_shards.len());
+        for shard in &owned_shards {
+            if let Some(shard_storage) = self.storage.shard_storage(*shard).await {
+                shard_storages.push(shard_storage);
+            }
+        }
+
+        let storage = self.storage.clone();
+        let certificate_epoch = self.current_committee_epoch();
+        let blob_id_owned = *blob_id;
+        let n_pruned = tokio::task::spawn_blocking(move || {
+            storage.prune_primary_slivers(&blob_id_owned, certificate_epoch, &shard_storages)
+        })
+        .map(unwrap_or_resume_unwind)
+        .await
+        .context("database error when pruning primary slivers")?;
+
+        tracing::info!(
+            n_pruned,
+            n_owned_shards = owned_shards.len(),
+            "pruned primary slivers after full dissemination"
+        );
+        Ok(n_pruned)
     }
 
     #[tracing::instrument(skip_all)]
@@ -5102,6 +5377,570 @@ mod tests {
             .await?;
 
         Ok(node)
+    }
+
+    /// Tests for "keep secondaries" post-dissemination pruning on a single node.
+    ///
+    /// A node whose storage holds all 4 test shards is the only member of its committee, so its own
+    /// signature forms a genuine all-shards certificate. A node holding only shard 0 gets a
+    /// committee partner, so its signature alone covers only part of the shards.
+    mod prune_primary_slivers {
+        use walrus_core::keys::ProtocolKeyPair;
+
+        use super::*;
+        use crate::node::storage::tests::get_sliver;
+
+        const ALL_SHARDS: [ShardIndex; 4] =
+            [ShardIndex(0), ShardIndex(1), ShardIndex(2), ShardIndex(3)];
+
+        /// The deletable object the test blob is registered under, unless a test says otherwise.
+        fn deletable_type() -> BlobPersistenceType {
+            BlobPersistenceType::Deletable {
+                object_id: FIXED_OBJECT_ID.into(),
+            }
+        }
+
+        fn registered(object_id: ObjectID, deletable: bool) -> ContractEvent {
+            BlobRegistered {
+                deletable,
+                ..BlobRegistered::for_testing_with_object_id(BLOB_ID, object_id)
+            }
+            .into()
+        }
+
+        fn certified(object_id: ObjectID, deletable: bool) -> ContractEvent {
+            BlobCertified {
+                deletable,
+                ..BlobCertified::for_testing_with_object_id(BLOB_ID, object_id)
+            }
+            .into()
+        }
+
+        /// Builds a node whose storage holds the test blob on `shards`, feeds it `events`, and
+        /// waits until `ready` holds.
+        async fn node_with_events(
+            shards: &[ShardIndex],
+            slivers: fn() -> WhichSlivers,
+            events: Vec<ContractEvent>,
+            pruning_enabled: bool,
+            garbage_collection_config: Option<GarbageCollectionConfig>,
+            ready: fn(&StorageNodeInner) -> bool,
+        ) -> TestResult<StorageNodeHandle> {
+            let spec: Vec<_> = shards
+                .iter()
+                .map(|shard| (*shard, vec![(BLOB_ID, slivers())]))
+                .collect();
+            let storage = populated_storage(&spec).await?;
+            let mut builder = StorageNodeHandle::builder()
+                .with_storage(storage)
+                .with_system_event_provider(events)
+                .with_node_started(true);
+            if !pruning_enabled {
+                builder = builder.with_primary_sliver_pruning_disabled();
+            }
+            if let Some(config) = garbage_collection_config {
+                builder = builder.with_garbage_collection_config(config);
+            }
+            let node = builder.build().await?;
+
+            let inner = node.as_ref().inner.clone();
+            retry_until_success_or_timeout(TIMEOUT, || {
+                let inner = inner.clone();
+                async move { if ready(&inner) { Ok(()) } else { Err(()) } }
+            })
+            .await
+            .expect("the node should process the blob events");
+            Ok(node)
+        }
+
+        /// A node holding the test blob, registered (and optionally certified) as a deletable
+        /// object, as the client stores blobs by default.
+        async fn node_with_blob(
+            shards: &[ShardIndex],
+            slivers: fn() -> WhichSlivers,
+            certify: bool,
+            pruning_enabled: bool,
+        ) -> TestResult<StorageNodeHandle> {
+            let mut events = vec![registered(FIXED_OBJECT_ID, true)];
+            if certify {
+                events.push(certified(FIXED_OBJECT_ID, true));
+            }
+            let ready: fn(&StorageNodeInner) -> bool = if certify {
+                |inner| inner.is_blob_certified(&BLOB_ID).unwrap_or(false)
+            } else {
+                |inner| {
+                    inner
+                        .storage
+                        .get_per_object_info(&FIXED_OBJECT_ID)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                }
+            };
+            node_with_events(shards, slivers, events, pruning_enabled, None, ready).await
+        }
+
+        fn certificate_for(
+            key_pair: &ProtocolKeyPair,
+            epoch: Epoch,
+            blob_id: BlobId,
+            blob_type: BlobPersistenceType,
+            signers: Vec<u16>,
+        ) -> ConfirmationCertificate {
+            let signed = key_pair.sign_message(&Confirmation::new(epoch, blob_id, blob_type));
+            let signed_messages = vec![signed; signers.len()];
+            ConfirmationCertificate::from_signed_messages_and_indices(signed_messages, signers)
+                .expect("aggregating signatures over the same message succeeds")
+        }
+
+        fn certificate(
+            key_pair: &ProtocolKeyPair,
+            epoch: Epoch,
+            blob_id: BlobId,
+            signers: Vec<u16>,
+        ) -> ConfirmationCertificate {
+            certificate_for(key_pair, epoch, blob_id, deletable_type(), signers)
+        }
+
+        fn own_certificate_for(
+            node: &StorageNodeHandle,
+            blob_type: BlobPersistenceType,
+        ) -> ConfirmationCertificate {
+            let inner = &node.as_ref().inner;
+            certificate_for(
+                &inner.protocol_key_pair,
+                inner.current_committee_epoch(),
+                BLOB_ID,
+                blob_type,
+                vec![0],
+            )
+        }
+
+        fn own_certificate(node: &StorageNodeHandle) -> ConfirmationCertificate {
+            own_certificate_for(node, deletable_type())
+        }
+
+        async fn n_stored(node: &StorageNodeHandle, sliver_type: SliverType) -> TestResult<usize> {
+            let (n_primary, n_secondary) = node.as_ref().sliver_counts_for_blob(&BLOB_ID).await?;
+            Ok(match sliver_type {
+                SliverType::Primary => n_primary,
+                SliverType::Secondary => n_secondary,
+            })
+        }
+
+        #[tokio::test]
+        async fn prunes_primaries_and_keeps_serving_secondaries() -> TestResult {
+            let _lock = global_test_lock().lock().await;
+            let node = node_with_blob(&ALL_SHARDS, || WhichSlivers::Both, true, true).await?;
+            let inner = node.as_ref().inner.clone();
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 4);
+
+            let n_pruned = inner
+                .prune_primary_slivers(&BLOB_ID, own_certificate(&node))
+                .await?;
+            assert_eq!(n_pruned, 4);
+            assert!(inner.storage.is_primary_pruned(&BLOB_ID)?);
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 0);
+            assert_eq!(n_stored(&node, SliverType::Secondary).await?, 4);
+
+            // Pruned blobs still count as stored, so the node keeps signing confirmations and
+            // does not try to recover the pruned primaries.
+            assert!(
+                inner
+                    .is_stored_at_all_shards_at_latest_epoch(&BLOB_ID)
+                    .await?
+            );
+            assert!(
+                inner
+                    .compute_storage_confirmation(&BLOB_ID, &deletable_type())
+                    .await
+                    .is_ok()
+            );
+
+            // Primary reads report the pruning; secondary reads still work.
+            let n_shards = inner.committee_service.get_shard_count();
+            for shard in ALL_SHARDS {
+                let pair_index = shard.to_pair_index(n_shards, &BLOB_ID);
+                assert!(matches!(
+                    inner
+                        .retrieve_sliver(&BLOB_ID, pair_index, SliverType::Primary)
+                        .await,
+                    Err(RetrieveSliverError::Pruned)
+                ));
+                assert!(
+                    inner
+                        .retrieve_sliver(&BLOB_ID, pair_index, SliverType::Secondary)
+                        .await
+                        .is_ok()
+                );
+            }
+
+            // A re-uploaded primary sliver is ignored.
+            let sliver = get_sliver(SliverType::Primary, 1);
+            let pair_index = sliver.sliver_index().to_pair_index::<Primary>(n_shards);
+            assert!(
+                !inner
+                    .store_sliver(BLOB_ID, pair_index, sliver, UploadIntent::Immediate)
+                    .await?
+            );
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 0);
+
+            // Pruning again is a no-op.
+            assert_eq!(
+                inner
+                    .prune_primary_slivers(&BLOB_ID, own_certificate(&node))
+                    .await?,
+                0
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn rejects_when_pruning_is_disabled() -> TestResult {
+            let _lock = global_test_lock().lock().await;
+            let node = node_with_blob(&ALL_SHARDS, || WhichSlivers::Both, true, false).await?;
+            let result = node
+                .as_ref()
+                .inner
+                .prune_primary_slivers(&BLOB_ID, own_certificate(&node))
+                .await;
+            assert!(matches!(result, Err(PrunePrimarySliversError::Disabled)));
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 4);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn rejects_blob_that_is_not_certified() -> TestResult {
+            let _lock = global_test_lock().lock().await;
+            let node = node_with_blob(&ALL_SHARDS, || WhichSlivers::Both, false, true).await?;
+            let result = node
+                .as_ref()
+                .inner
+                .prune_primary_slivers(&BLOB_ID, own_certificate(&node))
+                .await;
+            assert!(matches!(
+                result,
+                Err(PrunePrimarySliversError::NotCertified)
+            ));
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 4);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn rejects_certificate_that_misses_shards() -> TestResult {
+            let _lock = global_test_lock().lock().await;
+            // The node holds shards 0 and 3 (the test storage always creates shard 3); its
+            // committee partner holds shards 1 and 2 and did not sign.
+            let node = node_with_blob(&[ShardIndex(0)], || WhichSlivers::Both, true, true).await?;
+            let result = node
+                .as_ref()
+                .inner
+                .prune_primary_slivers(&BLOB_ID, own_certificate(&node))
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PrunePrimarySliversError::IncompleteCertificate {
+                        signed_shards: 2,
+                        n_shards: 4
+                    })
+                ),
+                "{result:?}"
+            );
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 1);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn rejects_invalid_certificates() -> TestResult {
+            let _lock = global_test_lock().lock().await;
+            let node = node_with_blob(&ALL_SHARDS, || WhichSlivers::Both, true, true).await?;
+            let inner = node.as_ref().inner.clone();
+            let key_pair = &inner.protocol_key_pair;
+            let epoch = inner.current_committee_epoch();
+
+            let cases = [
+                (
+                    "wrong epoch",
+                    certificate(key_pair, epoch + 1, BLOB_ID, vec![0]),
+                ),
+                (
+                    "wrong blob",
+                    certificate(key_pair, epoch, OTHER_BLOB_ID, vec![0]),
+                ),
+                (
+                    "duplicate signer",
+                    certificate(key_pair, epoch, BLOB_ID, vec![0, 0]),
+                ),
+                (
+                    "unknown signer",
+                    certificate(key_pair, epoch, BLOB_ID, vec![5]),
+                ),
+                (
+                    "wrong key",
+                    certificate(&ProtocolKeyPair::generate(), epoch, BLOB_ID, vec![0]),
+                ),
+            ];
+            for (name, certificate) in cases {
+                let result = inner.prune_primary_slivers(&BLOB_ID, certificate).await;
+                let expected = match name {
+                    "wrong epoch" => {
+                        matches!(result, Err(PrunePrimarySliversError::EpochMismatch { .. }))
+                    }
+                    _ => matches!(result, Err(PrunePrimarySliversError::InvalidCertificate(_))),
+                };
+                assert!(expected, "case {name}: unexpected result {result:?}");
+            }
+            assert!(!inner.storage.is_primary_pruned(&BLOB_ID)?);
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 4);
+            Ok(())
+        }
+
+        fn reregistered_object_id() -> ObjectID {
+            ObjectID::from_hex_literal("0x7e57").expect("valid object ID literal")
+        }
+
+        /// Replay protection: a certificate signed for a blob object that was later deleted must
+        /// not be accepted after the blob ID is re-registered in the same epoch. Test nodes
+        /// delete data immediately, so the deletion wiped this node's slivers in between.
+        #[tokio::test]
+        async fn rejects_replayed_certificate_after_delete_and_reregister() -> TestResult {
+            let _lock = global_test_lock().lock().await;
+            let events = Sender::new(48);
+            let node = StorageNodeHandle::builder()
+                .with_storage(
+                    populated_storage(
+                        &ALL_SHARDS.map(|shard| (shard, vec![(BLOB_ID, WhichSlivers::Both)])),
+                    )
+                    .await?,
+                )
+                .with_system_event_provider(events.clone())
+                .with_node_started(true)
+                .build()
+                .await?;
+            let inner = node.as_ref().inner.clone();
+            let wait_for = |condition: fn(&StorageNodeInner) -> bool| {
+                let inner = inner.clone();
+                async move {
+                    retry_until_success_or_timeout(TIMEOUT, || {
+                        let inner = inner.clone();
+                        async move { if condition(&inner) { Ok(()) } else { Err(()) } }
+                    })
+                    .await
+                    .expect("the node should reach the expected state");
+                }
+            };
+
+            // The node subscribes to the event channel shortly after it starts.
+            retry_until_success_or_timeout(TIMEOUT, || {
+                let ready = events.receiver_count() > 0;
+                async move { if ready { Ok(()) } else { Err(()) } }
+            })
+            .await
+            .expect("the node should subscribe to events");
+
+            // 1. The blob is stored and certified under the first object; a certificate is
+            //    signed for it.
+            events.send(registered(FIXED_OBJECT_ID, true))?;
+            events.send(certified(FIXED_OBJECT_ID, true))?;
+            wait_for(|inner| inner.is_blob_certified(&BLOB_ID).unwrap_or(false)).await;
+            let old_certificate = own_certificate(&node);
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 4);
+
+            // 2. The object is deleted; the node deletes the blob's data right away
+            //    (`enable_immediate_data_deletion` is on in test configs).
+            events.send(ContractEvent::from(
+                BlobDeleted::for_testing_with_object_id(BLOB_ID, FIXED_OBJECT_ID),
+            ))?;
+            wait_for(|inner| matches!(inner.storage.get_metadata(&BLOB_ID), Ok(None))).await;
+            // (The deletion removes the metadata and the slivers of owned shards in one
+            // transaction; waiting for the metadata to disappear shows it has happened.)
+
+            // 3. The same blob ID is re-registered and certified under a new object in the same
+            //    epoch, while this node holds no data for it.
+            events.send(registered(reregistered_object_id(), true))?;
+            events.send(certified(reregistered_object_id(), true))?;
+            wait_for(|inner| {
+                inner
+                    .storage
+                    .get_per_object_info(&reregistered_object_id())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|info| info.is_certified(inner.current_committee_epoch()))
+            })
+            .await;
+
+            // The replayed old certificate is rejected...
+            let result = inner.prune_primary_slivers(&BLOB_ID, old_certificate).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PrunePrimarySliversError::RegistrationNotCurrent)
+                ),
+                "{result:?}"
+            );
+            // ...and so is a permanent-typed one, which can't prove the data survived.
+            let result = inner
+                .prune_primary_slivers(
+                    &BLOB_ID,
+                    own_certificate_for(&node, BlobPersistenceType::Permanent),
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PrunePrimarySliversError::ObjectCertificateRequired)
+                ),
+                "{result:?}"
+            );
+            assert!(!inner.storage.is_primary_pruned(&BLOB_ID)?);
+            Ok(())
+        }
+
+        /// A certificate must name a registered object of *this* blob.
+        #[tokio::test]
+        async fn rejects_certificate_for_unknown_or_foreign_object() -> TestResult {
+            let _lock = global_test_lock().lock().await;
+            let foreign_object = reregistered_object_id();
+            let events = vec![
+                registered(FIXED_OBJECT_ID, true),
+                certified(FIXED_OBJECT_ID, true),
+                BlobRegistered {
+                    deletable: true,
+                    ..BlobRegistered::for_testing_with_object_id(OTHER_BLOB_ID, foreign_object)
+                }
+                .into(),
+            ];
+            let node = node_with_events(
+                &ALL_SHARDS,
+                || WhichSlivers::Both,
+                events,
+                true,
+                None,
+                |inner| {
+                    inner.is_blob_certified(&BLOB_ID).unwrap_or(false)
+                        && inner
+                            .storage
+                            .get_per_object_info(&reregistered_object_id())
+                            .ok()
+                            .flatten()
+                            .is_some()
+                },
+            )
+            .await?;
+            let inner = node.as_ref().inner.clone();
+            for object_id in [ObjectID::from_hex_literal("0xdead")?, foreign_object] {
+                let result = inner
+                    .prune_primary_slivers(
+                        &BLOB_ID,
+                        own_certificate_for(
+                            &node,
+                            BlobPersistenceType::Deletable {
+                                object_id: object_id.into(),
+                            },
+                        ),
+                    )
+                    .await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(PrunePrimarySliversError::RegistrationNotCurrent)
+                    ),
+                    "object {object_id}: {result:?}"
+                );
+            }
+            assert!(!inner.storage.is_primary_pruned(&BLOB_ID)?);
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 4);
+            Ok(())
+        }
+
+        /// Permanent-typed certificates are accepted only by nodes that never delete blob data
+        /// in the middle of an epoch (the production default).
+        #[tokio::test]
+        async fn permanent_certificate_depends_on_immediate_deletion() -> TestResult {
+            let _lock = global_test_lock().lock().await;
+            let events = || {
+                vec![
+                    registered(FIXED_OBJECT_ID, false),
+                    certified(FIXED_OBJECT_ID, false),
+                ]
+            };
+            let certified_ready: fn(&StorageNodeInner) -> bool =
+                |inner| inner.is_blob_certified(&BLOB_ID).unwrap_or(false);
+
+            // Test default: immediate deletion on, so the permanent certificate is refused.
+            let node = node_with_events(
+                &ALL_SHARDS,
+                || WhichSlivers::Both,
+                events(),
+                true,
+                None,
+                certified_ready,
+            )
+            .await?;
+            let result = node
+                .as_ref()
+                .inner
+                .prune_primary_slivers(
+                    &BLOB_ID,
+                    own_certificate_for(&node, BlobPersistenceType::Permanent),
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PrunePrimarySliversError::ObjectCertificateRequired)
+                ),
+                "{result:?}"
+            );
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 4);
+            drop(node);
+
+            // Production default: data is only deleted at epoch boundaries, so it is accepted.
+            let node = node_with_events(
+                &ALL_SHARDS,
+                || WhichSlivers::Both,
+                events(),
+                true,
+                Some(GarbageCollectionConfig {
+                    enable_immediate_data_deletion: false,
+                    ..GarbageCollectionConfig::default_for_test()
+                }),
+                certified_ready,
+            )
+            .await?;
+            let n_pruned = node
+                .as_ref()
+                .inner
+                .prune_primary_slivers(
+                    &BLOB_ID,
+                    own_certificate_for(&node, BlobPersistenceType::Permanent),
+                )
+                .await?;
+            assert_eq!(n_pruned, 4);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn refuses_when_secondaries_are_missing() -> TestResult {
+            let _lock = global_test_lock().lock().await;
+            let node = node_with_blob(&ALL_SHARDS, || WhichSlivers::Primary, true, true).await?;
+            let result = node
+                .as_ref()
+                .inner
+                .prune_primary_slivers(&BLOB_ID, own_certificate(&node))
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PrunePrimarySliversError::SecondarySliversNotStored)
+                ),
+                "{result:?}"
+            );
+            assert!(!node.as_ref().inner.storage.is_primary_pruned(&BLOB_ID)?);
+            assert_eq!(n_stored(&node, SliverType::Primary).await?, 4);
+            Ok(())
+        }
     }
 
     mod inconsistency_proof {

@@ -158,6 +158,12 @@ pub enum RetrieveSliverError {
     #[rest_api_error(reason = "FORBIDDEN_BLOB", status = ApiStatusCode::UnavailableForLegalReasons)]
     Forbidden,
 
+    /// The requested primary sliver was pruned after the blob was disseminated to all shards
+    /// ("keep secondaries" pruning). The secondary sliver is still available.
+    #[error("the requested primary sliver was pruned; read secondary slivers instead")]
+    #[rest_api_error(reason = "SLIVER_PRUNED", status = ApiStatusCode::FailedPrecondition)]
+    Pruned,
+
     /// The index of the identified sliver is out of range for the system.
     #[error("the requested sliver index is out of range: {0}")]
     #[rest_api_error(delegate)]
@@ -339,6 +345,86 @@ pub enum StoreSliverError {
     #[error("pending upload cache rejected sliver; too large for cache")]
     #[rest_api_error(reason = "SLIVER_TOO_LARGE", status = ApiStatusCode::FailedPrecondition)]
     SliverTooLarge,
+
+    #[error(transparent)]
+    #[rest_api_error(delegate)]
+    Internal(#[from] InternalError),
+}
+
+/// Error returned when a request to prune the primary slivers of a blob is rejected.
+#[derive(Debug, thiserror::Error, RestApiError)]
+#[rest_api_error(domain = ERROR_DOMAIN)]
+pub enum PrunePrimarySliversError {
+    /// The node is not configured to prune primary slivers.
+    #[error("primary sliver pruning is disabled on this node")]
+    #[rest_api_error(reason = "PRUNING_DISABLED", status = ApiStatusCode::FailedPrecondition)]
+    Disabled,
+
+    /// The blob is not certified according to this node.
+    #[error("the blob is not certified on this node")]
+    #[rest_api_error(reason = "NOT_CERTIFIED", status = ApiStatusCode::FailedPrecondition)]
+    NotCertified,
+
+    /// The node does not hold the secondary slivers of all its shards for this blob, so it must
+    /// not drop its primaries.
+    #[error("the node does not store the secondary slivers for all of its shards")]
+    #[rest_api_error(reason = "MISSING_SLIVERS", status = ApiStatusCode::FailedPrecondition)]
+    SecondarySliversNotStored,
+
+    /// The certificate is for a different epoch than the node's current committee epoch.
+    #[error(
+        "the certificate is for epoch {certificate_epoch}, but the current epoch is \
+        {current_epoch}"
+    )]
+    #[rest_api_error(reason = "EPOCH_MISMATCH", status = ApiStatusCode::FailedPrecondition)]
+    EpochMismatch {
+        /// The epoch of the certificate.
+        certificate_epoch: Epoch,
+        /// The current committee epoch of the node.
+        current_epoch: Epoch,
+    },
+
+    /// The certificate does not cover all shards.
+    #[error(
+        "the certificate signers hold {signed_shards} of {n_shards} shards; pruning primary \
+        slivers requires confirmations from all shards"
+    )]
+    #[rest_api_error(reason = "INCOMPLETE_CERTIFICATE", status = ApiStatusCode::InvalidArgument)]
+    IncompleteCertificate {
+        /// The number of shards held by the signers.
+        signed_shards: usize,
+        /// The total number of shards.
+        n_shards: usize,
+    },
+
+    /// The blob object the certificate was signed for is no longer registered (or belongs to a
+    /// different blob), so the blob's data may have been deleted and re-uploaded since the
+    /// confirmations were signed.
+    #[error(
+        "the blob object the certificate was signed for is not currently registered for this blob"
+    )]
+    #[rest_api_error(
+        reason = "REGISTRATION_NOT_CURRENT",
+        status = ApiStatusCode::FailedPrecondition
+    )]
+    RegistrationNotCurrent,
+
+    /// This node deletes blob data as soon as a blob is deleted, so a certificate for a permanent
+    /// blob cannot show that the data survived since the confirmations were signed.
+    #[error(
+        "this node deletes blob data immediately and only accepts certificates for a specific \
+        deletable blob object"
+    )]
+    #[rest_api_error(
+        reason = "OBJECT_CERTIFICATE_REQUIRED",
+        status = ApiStatusCode::FailedPrecondition
+    )]
+    ObjectCertificateRequired,
+
+    /// The certificate is malformed or its signature is invalid.
+    #[error("invalid certificate: {0}")]
+    #[rest_api_error(reason = "INVALID_CERTIFICATE", status = ApiStatusCode::InvalidArgument)]
+    InvalidCertificate(String),
 
     #[error(transparent)]
     #[rest_api_error(delegate)]

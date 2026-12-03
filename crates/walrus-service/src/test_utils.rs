@@ -902,6 +902,7 @@ pub struct StorageNodeHandleBuilder {
     event_stream_catchup_min_checkpoint_lag: Option<u64>,
     max_epochs_ahead: Option<u32>,
     blob_info_snapshot_certify: bool,
+    disable_primary_sliver_pruning: bool,
 }
 
 impl StorageNodeHandleBuilder {
@@ -985,6 +986,12 @@ impl StorageNodeHandleBuilder {
     /// Enable or disable certifying blob info snapshots on chain.
     pub fn with_blob_info_snapshot_certify(mut self, certify: bool) -> Self {
         self.blob_info_snapshot_certify = certify;
+        self
+    }
+
+    /// Disables "keep secondaries" primary-sliver pruning on the node (enabled by default in tests).
+    pub fn with_primary_sliver_pruning_disabled(mut self) -> Self {
+        self.disable_primary_sliver_pruning = true;
         self
     }
 
@@ -1174,6 +1181,7 @@ impl StorageNodeHandleBuilder {
             garbage_collection: self
                 .garbage_collection_config
                 .unwrap_or_else(GarbageCollectionConfig::default_for_test),
+            enable_primary_sliver_pruning: !self.disable_primary_sliver_pruning,
             ..storage_node_config().inner
         };
 
@@ -1452,6 +1460,7 @@ impl Default for StorageNodeHandleBuilder {
             event_stream_catchup_min_checkpoint_lag: None,
             max_epochs_ahead: None,
             blob_info_snapshot_certify: false,
+            disable_primary_sliver_pruning: false,
         }
     }
 }
@@ -3414,6 +3423,9 @@ pub fn storage_node_config() -> WithTempDir<StorageNodeConfig> {
             event_processor_config: Default::default(),
             pending_sliver_cache: Default::default(),
             disable_event_blob_writer: false,
+            // Pruning only happens when a client sends a full-dissemination certificate, so
+            // enabling it does not affect tests that never request it.
+            enable_primary_sliver_pruning: true,
             commission_rate: 0,
             voting_params: VotingParamsConfig {
                 voting_prices: VotingPrices {

@@ -736,6 +736,8 @@ pub async fn create_storage_node_configs(
             pending_sliver_cache: Default::default(),
             pending_metadata_cache: Default::default(),
             disable_event_blob_writer,
+            // Opt in per node by setting `enable_primary_sliver_pruning: true` in its config.
+            enable_primary_sliver_pruning: false,
             commission_rate: node.commission_rate,
             voting_params: VotingParamsConfig {
                 voting_prices: VotingPrices {
