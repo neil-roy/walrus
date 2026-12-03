@@ -38,6 +38,7 @@ use walrus_core::{
         quilt_encoding::{QuiltApi, QuiltStoreBlob, QuiltVersionV1},
     },
     ensure,
+    messages::BlobPersistenceType,
     metadata::{BlobMetadataApi as _, QuiltIndex},
 };
 use walrus_sdk::{
@@ -105,6 +106,7 @@ use super::{
     },
     backfill::{pull_archive_blobs, run_blob_backfill},
     cli_output::{
+        PrunePrimarySliversOutput,
         blob_download_url_entries,
         print_download_urls_for_blobs,
         print_download_urls_for_quilt,
@@ -406,6 +408,23 @@ impl ClientCommandRunner {
             } => {
                 self.blob_status(file_or_blob_id, timeout, rpc_url, encoding_type)
                     .await
+            }
+
+            CliCommands::PrunePrimarySlivers {
+                file_or_blob_id,
+                deletable_object_id,
+                timeout,
+                encoding_type,
+                rpc_arg: RpcArg { rpc_url },
+            } => {
+                self.prune_primary_slivers(
+                    file_or_blob_id,
+                    deletable_object_id,
+                    timeout,
+                    encoding_type,
+                    rpc_url,
+                )
+                .await
             }
 
             CliCommands::Info {
@@ -1649,6 +1668,39 @@ impl ClientCommandRunner {
             estimated_expiry_timestamp,
         }
         .print_output(self.json)
+    }
+
+    pub(crate) async fn prune_primary_slivers(
+        self,
+        file_or_blob_id: FileOrBlobId,
+        deletable_object_id: Option<ObjectID>,
+        timeout: Duration,
+        encoding_type: Option<EncodingType>,
+        rpc_url: Option<String>,
+    ) -> Result<()> {
+        tracing::debug!(?file_or_blob_id, "pruning primary slivers");
+        let config = self.config?;
+        let sui_read_client =
+            get_sui_read_client_from_rpc_node_or_wallet(&config, rpc_url, self.wallet).await?;
+        let refresher_handle = config
+            .build_refresher_and_run(sui_read_client.clone())
+            .await?;
+        let client = WalrusNodeClient::new(config, refresher_handle)?;
+
+        let encoding_type = encoding_type.unwrap_or(DEFAULT_ENCODING);
+        let blob_id =
+            file_or_blob_id.get_or_compute_blob_id(client.encoding_config(), encoding_type)?;
+        let blob_persistence_type = match deletable_object_id {
+            Some(object_id) => BlobPersistenceType::Deletable {
+                object_id: object_id.into(),
+            },
+            None => BlobPersistenceType::Permanent,
+        };
+
+        let outcome = client
+            .prune_primary_slivers(&blob_id, &blob_persistence_type, timeout)
+            .await?;
+        PrunePrimarySliversOutput::new(blob_id, outcome).print_output(self.json)
     }
 
     pub(crate) async fn info(

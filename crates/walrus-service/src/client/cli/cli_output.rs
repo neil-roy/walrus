@@ -22,6 +22,7 @@ use walrus_core::{
 use walrus_sdk::{
     format_event_id,
     node_client::{
+        PrunePrimarySliversOutcome,
         client_types::{self, StoredQuiltPatch},
         resource::RegisterBlobOp,
         responses::{BlobStoreResult, BlobStoreResultWithPath, EventOrObjectId, QuiltStoreResult},
@@ -96,6 +97,79 @@ pub trait CliOutput: Serialize {
         Ok(())
     }
 }
+/// Output of the `prune-primary-slivers` command.
+#[serde_with::serde_as]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrunePrimarySliversOutput {
+    #[serde_as(as = "serde_with::DisplayFromStr")]
+    blob_id: BlobId,
+    confirmed_shards: usize,
+    n_shards: usize,
+    node_results: Vec<PruneNodeResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PruneNodeResult {
+    node_index: usize,
+    result: Result<String, String>,
+}
+
+impl PrunePrimarySliversOutput {
+    pub(crate) fn new(blob_id: BlobId, outcome: PrunePrimarySliversOutcome) -> Self {
+        Self {
+            blob_id,
+            confirmed_shards: outcome.confirmed_shards,
+            n_shards: outcome.n_shards,
+            node_results: outcome
+                .node_results
+                .into_iter()
+                .map(|(node_index, result)| PruneNodeResult { node_index, result })
+                .collect(),
+        }
+    }
+}
+
+impl CliOutput for PrunePrimarySliversOutput {
+    fn print_cli_output(&self) {
+        if self.confirmed_shards < self.n_shards {
+            println!(
+                "{} only {} of {} shards confirmed storing blob {}; pruning requires all shards, \
+                so no primary slivers were pruned",
+                warning(),
+                self.confirmed_shards,
+                self.n_shards,
+                self.blob_id,
+            );
+            return;
+        }
+        let n_pruned = self
+            .node_results
+            .iter()
+            .filter(|node| node.result.is_ok())
+            .count();
+        println!(
+            "{} all {} shards confirmed blob {}; {} of {} nodes pruned their primary slivers",
+            if n_pruned == self.node_results.len() {
+                success()
+            } else {
+                warning()
+            },
+            self.n_shards,
+            self.blob_id,
+            n_pruned,
+            self.node_results.len(),
+        );
+        for node in &self.node_results {
+            match &node.result {
+                Ok(message) => println!("  node {}: {message}", node.node_index),
+                Err(message) => println!("  node {}: {} {message}", node.node_index, error()),
+            }
+        }
+    }
+}
+
 impl CliOutput for Vec<BlobStoreResultWithPath> {
     fn print_cli_output(&self) {
         for result in self {
@@ -1650,7 +1724,24 @@ fn plural_ending<T>(items: &[T]) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::csv_escape;
+    use super::{BlobId, PrunePrimarySliversOutcome, PrunePrimarySliversOutput, csv_escape};
+
+    #[test]
+    fn prune_output_serializes_blob_id_as_string() {
+        let blob_id = BlobId([7; 32]);
+        let output = PrunePrimarySliversOutput::new(
+            blob_id,
+            PrunePrimarySliversOutcome {
+                confirmed_shards: 10,
+                n_shards: 10,
+                node_results: vec![(0, Ok("pruned 3 primary sliver(s)".to_owned()))],
+            },
+        );
+        let json = serde_json::to_value(&output).expect("serializable");
+        assert_eq!(json["blobId"], blob_id.to_string());
+        assert_eq!(json["confirmedShards"], 10);
+        assert_eq!(json["nodeResults"][0]["nodeIndex"], 0);
+    }
 
     #[test]
     fn csv_escape_leaves_plain_fields_unchanged() {

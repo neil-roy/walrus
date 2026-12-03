@@ -375,6 +375,37 @@ pub enum CliCommands {
         #[serde(flatten)]
         rpc_arg: RpcArg,
     },
+    /// Prune the primary slivers of a fully disseminated blob (experimental).
+    ///
+    /// Requests storage confirmations from all storage nodes. Only if the confirming nodes hold
+    /// *all* shards, the confirmations are aggregated into a certificate and sent to every node.
+    /// Nodes that set `enable_primary_sliver_pruning` then delete their primary slivers for the
+    /// blob and keep only the secondary slivers ("keep secondaries" post-dissemination pruning).
+    /// Reads of the blob then decode from any 2f+1 secondary slivers.
+    PrunePrimarySlivers {
+        /// The filename or the blob ID of the blob to prune.
+        #[command(flatten)]
+        #[serde(flatten)]
+        file_or_blob_id: FileOrBlobId,
+        /// The Sui object ID of the blob, if it is deletable.
+        ///
+        /// Storage nodes confirm deletable blobs per object, so it is required for those.
+        #[arg(long)]
+        #[serde(default)]
+        deletable_object_id: Option<ObjectID>,
+        /// Maximum time to wait for storage confirmations from all storage nodes.
+        #[arg(long, value_parser = humantime::parse_duration, default_value = "30s")]
+        #[serde(default = "default::prune_confirmation_timeout")]
+        timeout: Duration,
+        /// The encoding type to use for computing the blob ID from a file.
+        #[arg(long, hide = true)]
+        #[serde(default)]
+        encoding_type: Option<EncodingType>,
+        /// The URL of the Sui RPC node to use.
+        #[command(flatten)]
+        #[serde(flatten)]
+        rpc_arg: RpcArg,
+    },
     /// Print information about the Walrus storage system this client is connected to.
     /// Several subcommands are available to print different information.
     ///
@@ -726,6 +757,7 @@ impl CliCommands {
             CliCommands::ReadQuilt { .. } => "read-quilt",
             CliCommands::ListPatchesInQuilt { .. } => "list-patches-in-quilt",
             CliCommands::BlobStatus { .. } => "blob-status",
+            CliCommands::PrunePrimarySlivers { .. } => "prune-primary-slivers",
             CliCommands::Info { .. } => "info",
             CliCommands::Health { .. } => "health",
             CliCommands::BlobId { .. } => "blob-id",
@@ -1919,6 +1951,10 @@ pub(crate) mod default {
 
     pub(crate) fn status_timeout() -> Duration {
         Duration::from_secs(10)
+    }
+
+    pub(crate) fn prune_confirmation_timeout() -> Duration {
+        Duration::from_secs(30)
     }
 
     pub(crate) fn bind_address() -> SocketAddr {
