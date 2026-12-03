@@ -16,7 +16,15 @@ use walrus_core::encoding::{
 };
 use walrus_test_utils::{random_data, random_subset};
 
-const N_SHARDS: u16 = 1000;
+/// Number of shards, overridable with `WALRUS_BENCH_N_SHARDS` (for example, to match a testbed).
+const DEFAULT_N_SHARDS: u16 = 1000;
+
+fn n_shards() -> u16 {
+    std::env::var("WALRUS_BENCH_N_SHARDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_N_SHARDS)
+}
 
 // The maximum symbol size is `u16::MAX`, which means a maximum blob size of ~13 GiB.
 // The blob size does not have to be a multiple of the number of symbols as we pad with 0s.
@@ -29,7 +37,7 @@ const BLOB_SIZES: &[(u64, &str)] = &[
 ];
 
 fn encoding_config() -> ReedSolomonEncodingConfig {
-    ReedSolomonEncodingConfig::new(NonZeroU16::new(N_SHARDS).unwrap())
+    ReedSolomonEncodingConfig::new(NonZeroU16::new(n_shards()).unwrap())
 }
 
 fn blob_encoding(c: &mut Criterion) {
@@ -88,8 +96,14 @@ fn blob_decoding(c: &mut Criterion) {
         group.throughput(criterion::Throughput::Bytes(*blob_size));
         let (sliver_pairs, metadata) = config.encode_with_metadata(blob.clone()).unwrap();
         let primary_slivers_for_decoding: Vec<_> = random_subset(
-            sliver_pairs.into_iter().map(|p| p.primary),
+            sliver_pairs.iter().map(|p| p.primary.clone()),
             config.n_primary_source_symbols().get().into(),
+        )
+        .collect();
+        // Decoding from secondary slivers is what a reader does once the primaries are pruned.
+        let secondary_slivers_for_decoding: Vec<_> = random_subset(
+            sliver_pairs.into_iter().map(|p| p.secondary),
+            config.n_secondary_source_symbols().get().into(),
         )
         .collect();
 
@@ -101,6 +115,26 @@ fn blob_decoding(c: &mut Criterion) {
             group.bench_with_input(
                 BenchmarkId::new(format!("decode_and_verify_{consistency_check}"), size_str),
                 &(&metadata, primary_slivers_for_decoding.clone()),
+                |b, (metadata, slivers)| {
+                    b.iter_batched(
+                        || slivers.clone(),
+                        |slivers| {
+                            let decoded_blob = config
+                                .decode_and_verify(metadata, slivers, consistency_check)
+                                .unwrap();
+                            assert_eq!(blob.len(), decoded_blob.len());
+                            assert_eq!(blob, decoded_blob);
+                        },
+                        BatchSize::SmallInput,
+                    );
+                },
+            );
+            group.bench_with_input(
+                BenchmarkId::new(
+                    format!("decode_secondary_and_verify_{consistency_check}"),
+                    size_str,
+                ),
+                &(&metadata, secondary_slivers_for_decoding.clone()),
                 |b, (metadata, slivers)| {
                     b.iter_batched(
                         || slivers.clone(),
